@@ -70,6 +70,39 @@ print(json.dumps(dict(type='result',text=r['model'])))
             self.install(self.sample())
         self.assertEqual(list((self.data/"plugins").iterdir()), [])
 
+    def test_manifest_capabilities_and_model_receipt(self):
+        self.assertEqual(plugin_install.capabilities({}), {"connectionTest":"none", "cancel":False,
+                                                          "resume":False, "quotaReport":False})
+        self.manifest["capabilities"] = {"connectionTest":"session", "resume":"yes"}
+        with self.assertRaisesRegex(ValueError, "能力声明"):
+            self.install(self.sample())
+        self.manifest["capabilities"] = {"connectionTest":"none", "resume":True}
+        installed = self.install(self.sample())
+        entry = next(h for h in studio.harnesses() if h["id"] == installed["id"])
+        self.assertTrue(entry["declared"] and entry["capabilities"]["resume"])
+        key = studio.action(dict(op="add_model", plugin=entry["id"],model="custom"))["id"]
+        with self.assertRaisesRegex(ValueError, "未声明"):
+            studio.action(dict(op="probe", profile=key))
+        with patch.object(studio,"model_text", return_value="wrong"):
+            self.assertFalse(studio.action(dict(op="probe", profile="codex/gpt-6.1-terra"))["ok"])
+
+    def test_quota_event_is_gated_on_manifest(self):
+        model = "test-quota"
+        self.manifest["models"] = [model]
+        self.manifest["entry"] = "quota.py"
+        self.manifest["capabilities"] = {"quotaReport": True}
+        program = ('import sys,json\njson.load(sys.stdin)\n'
+                   'print(json.dumps({"type":"quota","status":"exhausted"}))\n'
+                   'print(json.dumps({"type":"error","message":"quota exhausted"}))')
+        self.install(archive([("plugin.json",json.dumps(self.manifest)),("quota.py",program)]))
+        selection = studio.profile(self.manifest["id"]+"/"+model)
+        for enabled in (True, False):
+            selection["capabilities"]["quotaReport"] = enabled
+            events = []
+            with self.assertRaisesRegex(ValueError, "quota exhausted"):
+                studio.model_text(selection,"test",self.data,lambda msg,**kw:events.append(kw))
+            self.assertEqual([e["quota"]["status"] for e in events], ["exhausted"] if enabled else [])
+
     def test_model_input_and_disabled_plugin(self):
         for invalid in ("", "-m", "one\ntwo", "x"*121):
             with self.assertRaises(ValueError):

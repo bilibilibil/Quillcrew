@@ -29,7 +29,7 @@
   </div>
 </main></div>
 <dialog id="projectDialog"><form id="projectForm"><h2>登记本地项目</h2><label>Git 仓库根目录<input id="path" required placeholder="/Users/…/my-project"></label><label>联调命令<input id="test" required value="python3 -m unittest discover -s tests"></label><p>命令在独立联调工作区执行。审批卡将显示目标分支和基线。</p><footer><button type="button" data-close>取消</button><button class="primary">保存项目</button></footer></form></dialog>
-<dialog id="connectionDialog"><h2>工位与连接</h2><button id="manageHarness">安装插件或填写模型 ID</button><h3>启用项目插件</h3><div id="channels"></div><section id="deepseekConfig" class="card"><h3>DeepSeek Harness</h3><p id="credentialSource"></p>
+<dialog id="connectionDialog"><h2>工位与连接</h2><button id="manageHarness">安装插件或填写模型 ID</button><h3>启用项目插件</h3><div id="channels"></div><section class="card"><h3>Harness 能力</h3><label>连接与模型<select id="probeProfile"></select></label><p id="probeCaps"></p><button id="probeButton">测试所选连接</button><p id="probeResult" role="status"></p></section><section id="deepseekConfig" class="card"><h3>DeepSeek Harness</h3><p id="credentialSource"></p>
 <label>专用 API Key<input type="password" id="deepseekKey" autocomplete="new-password" spellcheck="false" maxlength="4096" placeholder="使用 Harness 已有凭据时可留空"></label>
 <div class="actions"><button type="button" id="clearDeepseek" hidden>移除专用密钥</button><button type="button" id="saveDeepseek">保存到钥匙串</button><button type="button" id="testDeepseek">测试连接</button></div>
 <p id="deepseekResult" role="status" aria-live="polite"></p></section><h3>工位的默认模型</h3><div id="preferences"></div><footer><button data-close>取消</button><button class="primary" id="saveConnections">保存配置</button></footer></dialog>

@@ -6,6 +6,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+import contracts
 import server
 import studio
 
@@ -62,6 +63,79 @@ class ProjectFlow(unittest.TestCase):
         self.send("approve",child=self.ids[idx])
         scope = ["web","api"][idx]
         self.run_model(dict(files=[dict(path=scope+"/old.txt",content="new\n")]))
+
+    def test_reference_content_and_atomic_write_protection(self):
+        items = self.flow()["items"]
+        item = items[0]
+        item.update(writePaths=["web", "new.txt"], readOnly=["web/old.txt", "api/old.txt"])
+        self.send("edit", items=items, contract="shared")
+        (self.repo/"api/old.txt").write_text("local private uncommitted text")
+        self.send("approve", child=item["id"])
+        fn, *args = self.jobs.pop()
+        invalid = [{"path": "new.txt", "content": "should not be created"},
+                   {"path": "web/old.txt", "content": "must not be accepted"}]
+        with patch.object(studio, "call_model", return_value={"files": invalid}) as model:
+            fn(*args)
+        context = json.loads(model.call_args.args[1].rsplit("\n", 1)[1])
+        self.assertEqual(context["readOnlyFiles"], {"api/old.txt":"old\n", "web/old.txt":"old\n"})
+        self.assertEqual(context["files"], {})
+        result = self.flow()["items"][0]
+        self.assertEqual(result["state"], "error")
+        self.assertIn("只读", result["current"])
+        self.assertFalse((Path(result["work"])/"new.txt").exists())
+        self.assertEqual((Path(result["work"])/"web/old.txt").read_text(), "old\n")
+        self.send("revise", child=item["id"])
+        self.send("approve", child=item["id"])
+        self.run_model({"files":[{"path":"web/new.txt","content":"web"},{"path":"new.txt","content":"other"}]})
+        self.send("commit", child=item["id"])
+        result = self.flow()["items"][0]
+        self.assertEqual(result["approval"]["writePaths"], ["web", "new.txt"])
+        self.assertEqual(set(studio.git(self.repo, "diff", "--name-only", result["start"], result["commit"]).splitlines()),
+                         {"web/new.txt", "new.txt"})
+
+    def test_reference_can_come_from_approved_upstream(self):
+        items = self.flow()["items"]
+        front, back = items
+        front.update(readOnly=["api/schema.txt"], depends=[back["id"]])
+        self.send("edit", items=items, contract="shared")
+        self.send("approve", child=back["id"])
+        self.run_model({"files":[{"path":"api/schema.txt", "content":"total: integer"}]})
+        self.send("commit", child=back["id"])
+        self.send("approve", child=front["id"])
+        fn, *args = self.jobs.pop()
+        with patch.object(studio, "call_model", return_value={"files":[{"path":"web/old.txt","content":"uses schema"}]}) as model:
+            fn(*args)
+        context = json.loads(model.call_args.args[1].rsplit("\n",1)[1])
+        self.assertEqual(context["readOnlyFiles"], {"api/schema.txt":"total: integer"})
+        self.send("commit", child=front["id"])
+
+    def test_invalid_reference_never_dispatches(self):
+        items = self.flow()["items"]
+        for invalid in ["missing.txt", "api"]:
+            items[0]["readOnly"] = [invalid]
+            self.send("edit", items=items, contract="shared")
+            with self.assertRaisesRegex(ValueError, "只读参考"):
+                self.send("approve", child=self.ids[0])
+            self.assertFalse(self.jobs)
+
+    def test_contract_checks_and_versioned_consent(self):
+        items = self.flow()["items"]
+        offer = dict(key="summary", role="provide", method="GET", path="/a?a=2&b=1", status=200,
+                     fields={"total":"integer","extra":"boolean"}, errors=[404])
+        need = dict(offer, role="consume", path="/a?b=1&a=2", fields={"total":"number"})
+        items[0]["interfaces"], items[1]["interfaces"] = [need], [offer]
+        self.assertEqual(contracts.compare(items), [])
+        need.update(method="POST", path="/v2", status=201, errors=[], fields={"total":"string","more":"array"})
+        self.send("edit", items=items, contract="shared")
+        issues = contracts.compare(self.flow()["items"])
+        self.assertEqual(len(issues), 1)
+        for text in ("POST / GET", "/v2 / /a", "201 / 200", "string / integer", "缺失", "404"):
+            self.assertIn(text, issues[0]["detail"])
+        with self.assertRaisesRegex(ValueError, "接口冲突"):
+            self.send("approve", child=self.ids[1], acceptConflicts=[])
+        self.assertFalse(self.jobs)
+        self.send("approve", child=self.ids[1], acceptConflicts=issues)
+        self.assertEqual(self.flow()["items"][1]["approval"]["acceptedConflicts"], issues)
 
     def test_office_step_is_scoped_to_origin_flow_and_child(self):
         cid = self.ids[0]

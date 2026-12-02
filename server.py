@@ -55,6 +55,7 @@ def plugins():
     for path in [*sorted((ROOT / "plugins").glob("*/plugin.json")), *sorted((DATA / "plugins").glob("*/plugin.json"))]:
         try:
             info = json.loads(path.read_text())
+            plugin_install.capabilities(info)
             entry = (path.parent / info["entry"]).resolve()
             if (info["protocol"] == 1 and info["id"] == path.parent.name
                     and re.fullmatch(r"[a-z0-9_-]+", info["id"])

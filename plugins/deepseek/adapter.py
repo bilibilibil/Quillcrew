@@ -18,7 +18,7 @@ def failure(reason):
     message = str(reason).lower()
     if any(s in message for s in ("missing_credential", "no api key", "401", "unauthorized", "invalid api key")):
         return "DeepSeek 凭据缺失或认证失败，请检查工位与连接"
-    if any(s in message for s in ("quota", "balance", "insufficient", "402", "429", "rate_limit")):
+    if any(s in message for s in ("quota", "balance", "insufficient", "402", "429", "rate_limit", "rate limit")):
         return "DeepSeek 额度不足或请求受限，请检查账户额度后重试"
     return "DeepSeek 运行失败，请检查 Harness 的模型设置、网络或账户状态"
 
@@ -58,7 +58,12 @@ def exchange(proc, prompt, model):
             emit("progress", message=f"DeepSeek · {e['phase']} · 第 {e.get('step', 1)} 步")
         elif e["type"] in ("final", "error"):
             if e["type"] == "error" or e.get("reason", {}).get("kind") != "completed":
-                raise ValueError(failure(e.get("reason") or e.get("message")))
+                reason = e.get("reason") or e.get("message")
+                message = failure(reason)
+                if message.startswith("DeepSeek 额度不足"):
+                    limited = any(word in str(reason).lower() for word in ("429", "rate_limit", "rate limit"))
+                    emit("quota", status="rate_limited" if limited else "exhausted")
+                raise ValueError(message)
             result = e.get("text")
     if proc.wait() or not result:
         raise ValueError("Harness 没有返回完整答复，请检查 headless --json 入口")

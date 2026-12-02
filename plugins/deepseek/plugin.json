@@ -1,1 +1,15 @@
-{"protocol":1,"id":"deepseek","name":"DeepSeek Harness","entry":"adapter.py","models":["headless-default"]}
+{
+  "protocol": 1,
+  "id": "deepseek",
+  "name": "DeepSeek Harness",
+  "entry": "adapter.py",
+  "models": [
+    "headless-default"
+  ],
+  "capabilities": {
+    "connectionTest": "receipt",
+    "cancel": false,
+    "resume": false,
+    "quotaReport": true
+  }
+}

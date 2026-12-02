@@ -12,9 +12,11 @@ def answer(model, data):
     frontend = "frontend/index.html"
     backend = "backend/api.py"
     if model == "planner":
+        api = {"key": "summary", "method": "GET", "path": "/api/projects?status=summary",
+               "status": 200, "errors": [], "fields": {"total": "integer", "active": "integer", "paused": "integer"}}
         return {"priority": "P2", "reason": "可按接口约定并行开发。", "contract": "GET /api/projects?status=summary 返回 total、active、paused。",
-                "items": [{"title": "展示项目总览", "scope": frontend, "goal": "保留筛选，新增独立统计与错误提示。", "after": []},
-                          {"title": "计算项目统计", "scope": backend, "goal": "根据现有项目动态统计。", "after": []}]}
+                "items": [{"title": "展示项目总览", "writePaths": [frontend], "readOnly": [backend], "interfaces": [dict(api, role="consume")], "goal": "保留筛选，新增独立统计与错误提示。", "after": []},
+                          {"title": "计算项目统计", "writePaths": [backend], "readOnly": [frontend], "interfaces": [dict(api, role="provide")], "goal": "根据现有项目动态统计。", "after": []}]}
     if model == "frontend":
         path = frontend
         if data.get("reviewNotes"):

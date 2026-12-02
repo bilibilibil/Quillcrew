@@ -2,5 +2,11 @@
   "protocol": 1,
   "id": "zcode",
   "name": "ZCode / GLM",
-  "entry": "adapter.py"
+  "entry": "adapter.py",
+  "capabilities": {
+    "connectionTest": "session",
+    "cancel": false,
+    "resume": false,
+    "quotaReport": false
+  }
 }

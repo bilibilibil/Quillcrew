@@ -9,9 +9,11 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 
+import contracts
 import plugin_install
 import server as board
 
@@ -38,6 +40,22 @@ def repo_info(path):
                 base=git(root, "rev-parse", "HEAD"), recent=git(root, "log", "-4", "--oneline"), dirty=git(root, "status", "--short")[:1600])
 
 
+def harness_manifest(key):
+    path = board.ROOT / "plugins" / key / "plugin.json"
+    if not path.is_file():
+        path = board.DATA / "plugins" / key / "plugin.json"
+    return json.loads(path.read_text())
+
+
+def harnesses():
+    result = []
+    for key, (name, _) in board.plugins().items():
+        manifest = harness_manifest(key)
+        result.append(dict(id=key, name=name, capabilities=plugin_install.capabilities(manifest),
+                           declared="capabilities" in manifest))
+    return result
+
+
 def profiles(db=None):
     if db is None:
         with board.database() as connection:
@@ -45,17 +63,15 @@ def profiles(db=None):
     custom = board.setting(db, "customModels", {})
     result = []
     for key, (name, entry) in board.plugins().items():
-        manifest_path = board.ROOT / "plugins" / key / "plugin.json"
-        if not manifest_path.is_file():
-            manifest_path = board.DATA / "plugins" / key / "plugin.json"
-        manifest = json.loads(manifest_path.read_text())
+        manifest = harness_manifest(key)
         models = manifest.get("models", [])
         if key == "zcode":
             config = entry.with_name("settings.local.json")
             settings = json.loads(config.read_text()) if config.exists() else {}
             models = [os.getenv("BOARD_GLM_MODEL") or settings.get("model", "GLM-5.4")]
         for model in dict.fromkeys([*models, *custom.get(key, [])]):
-            result.append(dict(id=key + "/" + model, plugin=key, model=model, name=name + " · " + model))
+            result.append(dict(id=key + "/" + model, plugin=key, model=model, name=name + " · " + model,
+                               capabilities=plugin_install.capabilities(manifest)))
     return result
 
 
@@ -124,7 +140,7 @@ def structured_reply(text):
     raise ValueError("无法识别结构化返回")
 
 
-def model_text(selection, prompt, where, progress, timeout=660):
+def model_text(selection, prompt, where, progress, timeout=660, action="run"):
     entry = board.plugins()[selection["plugin"]][1]
     with subprocess.Popen([sys.executable, str(entry)], cwd=where, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -132,7 +148,7 @@ def model_text(selection, prompt, where, progress, timeout=660):
         timer = threading.Timer(timeout, board.stop_group, (proc, signal.SIGKILL))
         timer.start()
         try:
-            proc.stdin.write(json.dumps(dict(action="run", prompt=prompt, model=selection["model"])))
+            proc.stdin.write(json.dumps(dict(action=action, prompt=prompt, model=selection["model"])))
             proc.stdin.close()
             result = None
             for line in proc.stdout:
@@ -145,7 +161,14 @@ def model_text(selection, prompt, where, progress, timeout=660):
                     progress(str(data["message"])[:400])
                 elif data["type"] == "error":
                     raise ValueError(data["message"][:800])
-                elif data["type"] == "result":
+                elif data["type"] == "quota" and selection.get("capabilities", {}).get("quotaReport"):
+                    status = data.get("status")
+                    if status in ("exhausted", "rate_limited"):
+                        message = "提供方报告额度不足" if status == "exhausted" else "提供方报告请求受限"
+                        progress(message, quota=dict(status=status, at=board.stamp()))
+                elif data["type"] == "ready" and action == "check" and data.get("model") == selection["model"]:
+                    result = "ready"
+                elif data["type"] == "result" and action == "run":
                     result = board.required(data["text"], 2_000_000)
             if proc.wait() or not result:
                 raise ValueError("模型进程结束，缺少完整交付")
@@ -171,6 +194,30 @@ def call_model(selection, prompt, where, progress):
 connection_lock = threading.Lock()
 
 
+def probe(selection):
+    mode = selection["capabilities"]["connectionTest"]
+    if mode == "none":
+        raise ValueError("此 Harness 未声明连接测试")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            if mode == "session":
+                ready = model_text(selection, "", folder, lambda *a, **kw: None, timeout=90, action="check")
+                ok = ready == "ready"
+                message = "已建立选定模型的会话或适配器握手"
+            else:
+                token = "QUILL_" + uuid.uuid4().hex[:12].upper()
+                reply = model_text(selection, "仅返回以下校验词，不使用工具：" + token,
+                                   folder, lambda *a, **kw: None, timeout=90)
+                ok = reply.strip() == token
+                message = "模型回执已核验"
+        if not ok:
+            message = "模型回执不匹配"
+    except (OSError, ValueError) as exc:
+        ok = False
+        message = str(exc)[:180] if isinstance(exc, ValueError) else "无法启动插件"
+    return dict(ok=ok, message=message, at=board.stamp(), profile=selection["id"])
+
+
 def deepseek_connection(body):
     if "deepseek" not in board.plugins():
         raise ValueError("请先安装 DeepSeek Harness 插件")
@@ -194,18 +241,9 @@ def deepseek_connection(body):
         else:
             source = "Harness 本机配置"
         if op == "deepseek_test":
-            token = "QUILL_" + uuid.uuid4().hex[:12].upper()
-            try:
-                result = model_text(profile("deepseek/headless-default"),
-                                    "仅返回以下校验词，不使用工具：" + token,
-                                    board.DATA, lambda *args, **kwargs: None, timeout=90)
-                ok = result.strip() == token
-                message = "模型回执已核验" if ok else "收到模型答复，但校验词不匹配"
-            except (OSError, ValueError) as exc:
-                ok = False
-                message = str(exc)[:180] if isinstance(exc, ValueError) else "无法启动 DeepSeek 插件"
+            check = probe(profile("deepseek/headless-default"))
             with board.database() as db:
-                board.save_setting(db, "deepseekCheck", dict(ok=ok, message=message, at=board.stamp(), source=source))
+                board.save_setting(db, "deepseekCheck", dict(check, source=source))
         with board.database() as db:
             return dict(saved=saved, source=source, check=board.setting(db, "deepseekCheck", None))
     finally:
@@ -221,16 +259,73 @@ def safe_path(value):
     return value
 
 
+def write_paths(item):
+    return item.get("writePaths") or [item["scope"]]
+
+
+def path_list(values):
+    if not isinstance(values, list) or len(values) > 32:
+        raise ValueError("每项文件清单最多 32 条")
+    return list(dict.fromkeys(safe_path(path) for path in values))
+
+
+def file_policy(data):
+    writes = path_list(data["writePaths"] if "writePaths" in data else [data["scope"]])
+    refs = path_list(data.get("readOnly", []))
+    if not writes or any(path in refs for path in writes):
+        raise ValueError("请填写可修改范围，同一文件不能同时列为可修改和只读")
+    return dict(scope=writes[0], writePaths=writes, readOnly=refs,
+                interfaces=contracts.interfaces(data.get("interfaces", [])))
+
+
+def pathspecs(item):
+    return [":(literal)" + p for p in write_paths(item)]
+
+
+def writable(name, scopes):
+    return any(PurePosixPath(name).is_relative_to(p) for p in scopes)
+
+
+def reference_files(repo, rev, paths, dependencies=()):
+    result = {}
+    size = 0
+    for path in paths:
+        for version in (*dependencies, rev):
+            entry = git(repo, "ls-tree", "-z", version, "--", ":(literal)" + path)
+            if entry:
+                break
+        if not entry or entry.split("\t", 1)[0].split()[:2] not in (["100644", "blob"], ["100755", "blob"]):
+            raise ValueError("只读参考必须是该版本已跟踪的普通文件：" + path)
+        obj = entry.split("\t", 1)[0].split()[2]
+        length = int(git(repo, "cat-file", "-s", obj))
+        size += length
+        if length > 100000 or size > 140000:
+            raise ValueError("只读参考内容过大，请缩小范围")
+        raw = subprocess.check_output(["git", "cat-file", "blob", obj], cwd=repo)
+        try:
+            if b"\0" in raw:
+                raise ValueError("只读参考必须是文本文件：" + path)
+            result[path] = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("只读参考需要 UTF-8 文本：" + path) from exc
+    return result
+
+
 def plan(fid):
     try:
         with board.database() as db:
             flow = read(db, fid)
         project = flow["project"]
-        names = git(project["path"], "ls-tree", "-r", "--name-only", project["base"]).splitlines()
+        names = git(project["path"], "ls-tree", "-r", "--name-only", "-z", project["base"]).rstrip("\0").split("\0")
         prompt = ('你是工程秘书。根据留言和基线文件名拆分工作，可并行交付的前后端应各有一项。'
                   '只返回 JSON 对象，结构 {"priority":"P2","reason":"分级和拆分理由","contract":"共同接口约定",'
-                  '"items":[{"title":"工作标题","scope":"一个实际相对目录或文件","goal":"可验收的目标","after":[]}]}。after 填上游任务序号（从 1 开始，只能引用前项）。'
-                  '优先级 P1 紧急 P2 常规 P3 待排期。scope 不得为项目根。不要调用工具。\n'
+                  '"items":[{"title":"工作标题","writePaths":["可写相对路径"],"readOnly":["必要的基线参考文件名"],"interfaces":[],"goal":"可验收的目标","after":[]}]}。after 填上游任务序号（从 1 开始，只能引用前项）。'
+                  '前后端分别声明调用或提供的接口，有对应关系时使用相同 key，保留需求中的差异。接口对象示例 '
+                  '{"key":"项目总览","role":"consume","method":"GET","path":"/api/projects?status=summary",'
+                  '"status":200,"fields":{"total":"integer"},"errors":[]}；提供方 role=provide。'
+                  'errors 只填 HTTP 错误状态整数，字段类型使用 JSON 类型或 integer。无接口填空数组。'
+                  '只读参考选择实际基线文件，或由已声明上游依赖明确交付的文件。无法确定就留空。'
+                  '优先级 P1 紧急 P2 常规 P3 待排期。可写范围不得为项目根。不要调用工具。\n'
                   + json.dumps(dict(message=flow["raw"], files=names[:800]), ensure_ascii=False))
         folder = board.DATA / "项目协作" / fid
         folder.mkdir(parents=True, exist_ok=True)
@@ -247,6 +342,7 @@ def plan(fid):
         retaining = bool(flow["items"])
         change(fid, message="新的秘书建议已保存，保留手动任务清单" if retaining else "秘书已提交建议，等待手动指派",
                state="draft", items=flow["items"] if retaining else items,
+               conflicts=contracts.compare(flow["items"] if retaining else items),
                reason=board.required(card["reason"], 4000), priority=card["priority"],
                contract=flow["contract"] if retaining else board.required(card["contract"], 8000), suggestion=card)
     except Exception as exc:
@@ -255,15 +351,19 @@ def plan(fid):
 
 def draft(data):
     return dict(id=uuid.uuid4().hex[:10], title=board.required(data["title"], 100),
-                scope=safe_path(data["scope"]), goal=board.required(data["goal"], 6000),
+                **file_policy(data), goal=board.required(data["goal"], 6000),
                 state="draft", agent="", profile="", depends=[], attempt=0, log=[])
 
 
-def read_context(work, scope):
-    names = git(work, "ls-files", "-z", "--", ":(literal)" + scope).split("\0")
+def read_context(work, scopes, refs=()):
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    names = git(work, "ls-files", "-z", "--", *[":(literal)" + p for p in scopes]).split("\0")
     files = {}
     total = 0
     for name in filter(None, names):
+        if name in refs:
+            continue
         file = Path(work, name)
         if file.resolve() != file or not file.is_file() or file.stat().st_size > 100000:
             continue
@@ -278,7 +378,8 @@ def read_context(work, scope):
     return files
 
 
-def apply_files(work, scope, files):
+def apply_files(work, scope, files, refs=()):
+    scopes = [scope] if isinstance(scope, str) else scope
     if not isinstance(files, list) or not 1 <= len(files) <= 80:
         raise ValueError("缺少文件交付")
     pending = {}
@@ -286,7 +387,9 @@ def apply_files(work, scope, files):
     for item in files:
         name = safe_path(item["path"])
         target = work / name
-        if (not PurePosixPath(name).is_relative_to(scope) or target.resolve() != target
+        if name in refs or any(target.exists() and (work / ref).exists() and target.samefile(work / ref) for ref in refs):
+            raise ValueError("模型尝试修改只读参考文件：" + name)
+        if (not writable(name, scopes) or target.resolve() != target
                 or not isinstance(item["content"], str) or target in pending or target.is_dir()):
             raise ValueError("文件超出审批范围或路径无效：" + name)
         pending[target] = item["content"]
@@ -311,10 +414,10 @@ def difference(work):
 
 def snapshot_tree(flow, item):
     work = item["work"]
-    git(work, "add", "--", ":(literal)" + item["scope"])
+    git(work, "add", "--update")
     tree = git(work, "write-tree")
     changed = git(work, "diff", "--name-only", "-z", "--no-renames", item["start"], tree, "--")
-    if any(not PurePosixPath(path).is_relative_to(item["scope"]) for path in changed.split("\0") if path):
+    if any(not writable(path, write_paths(item)) or path in item.get("readOnly", []) for path in changed.split("\0") if path):
         raise ValueError("交付包含审批范围外的文件，请核对工作区")
     # Keep uncommitted deliveries reachable after worktree changes and Git GC.
     ref = f"refs/quillcrew/reviews/{flow['id']}/{item['id']}/{item['attempt']}"
@@ -345,7 +448,7 @@ def review_diff(flow, item, body):
     if target:
         patch = git(flow["project"]["path"], "-c", "core.quotePath=false", "diff", "--no-color",
                     "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
-                    base, target, "--", ":(literal)" + record["approval"]["scope"])
+                    base, target, "--", *pathspecs(record["approval"]))
     elif record is item and item["state"] == "review":
         patch = difference(item["work"])
     else:
@@ -415,24 +518,33 @@ def develop(fid, cid):
         change(fid, cid, "独立工作区已创建", branch=branch, work=str(work), start=start)
         previous = prior_delivery(item)
         notes = [note for note in item.get("notes", []) if not note.get("resolvedIn")]
-        if previous and previous["approval"]["scope"] == item["scope"]:
-            pathspec = ":(literal)" + item["scope"]
-            if git(work, "diff", "--name-only", previous["start"], start, "--", pathspec):
-                raise ValueError("上游已改变返工范围内的文件，请按新基线重新规划")
-            git(work, "restore", "--source=" + previous["tree"], "--staged", "--worktree", "--", pathspec)
+        policy = item["approval"]
+        scopes = write_paths(policy)
+        refs = reference_files(work, start, policy.get("readOnly", []))
+        if previous and write_paths(previous["approval"]) == scopes:
+            # Restore only files changed by the previous attempt; a declared path may be new.
+            changed = git(work, "diff", "--name-only", "-z", "--no-renames", previous["start"], previous["tree"],
+                          "--", *pathspecs(policy)).split("\0")
+            restore = [":(literal)" + name for name in changed if name and name not in refs]
+            if restore:
+                if git(work, "diff", "--name-only", previous["start"], start, "--", *restore):
+                    raise ValueError("上游已改变返工范围内的文件，请按新基线重新规划")
+                git(work, "restore", "--source=" + previous["tree"], "--staged", "--worktree", "--", *restore)
         if notes:
             change(fid, cid, f"正在按第 {notes[-1]['attempt']} 轮的审阅批注返工")
-        files = read_context(work, item["scope"])
+        files = read_context(work, scopes, refs)
         prompt = ('你是获批的开发 Agent，根据下方留言、接口和子任务完成代码。如有 reviewNotes，请在提供的上一轮文件上逐条落实反馈。'
-                  '只提交该范围内需要修改或新增的文本文件。'
+                  '只提交 writePaths 内需要修改或新增的文件。readOnlyFiles 仅供参考，禁止写入。'
                   '返回单个 JSON 对象 {"files":[{"path":"项目根相对路径","content":"完整文件内容"}]}。'
                   '不要返回 Markdown 或调用工具。\n' + json.dumps(dict(request=flow["raw"],
                   contract=flow["contract"], task=item["goal"], role=item["approval"]["role"],
-                  scope=item["scope"], files=files, reviewNotes=notes), ensure_ascii=False))
-        answer = call_model(profile(item["profile"]), prompt, work,
-                            lambda msg, **kw: change(fid, cid, msg, **kw))
-        apply_files(work, item["scope"], answer["files"])
-        git(work, "add", "-N", "--", ":(literal)" + item["scope"])
+                  scope=item["scope"], writePaths=scopes, files=files, readOnlyFiles=refs,
+                  interfaces=policy.get("interfaces", []), reviewNotes=notes), ensure_ascii=False))
+        with tempfile.TemporaryDirectory() as sandbox:
+            answer = call_model(profile(item["profile"]), prompt, sandbox,
+                                lambda msg, **kw: change(fid, cid, msg, **kw))
+        apply_files(work, scopes, answer["files"], refs)
+        git(work, "add", "-N", "--", *[":(literal)" + f["path"] for f in answer["files"]])
         patch = difference(work)
         if not patch:
             raise ValueError("模型交付没有产生代码变更")
@@ -533,8 +645,12 @@ def configure(items, body, agents):
     output = []
     for data in incoming:
         old = next((i for i in items if i["id"] == data["id"]), None)
+        old_values = dict(old, **file_policy(old)) if old else {}
+        policy_input = old_values | data
+        if old and "writePaths" not in data and data.get("scope", old["scope"]) != old["scope"]:
+            policy_input.pop("writePaths", None)
         values = dict(title=board.required(data["title"], 100), goal=board.required(data["goal"], 6000),
-                      scope=safe_path(data["scope"]), profile=data["profile"], agent=data["agent"],
+                      **file_policy(policy_input), profile=data["profile"], agent=data["agent"],
                       depends=list(dict.fromkeys(data["depends"])))
         if values["agent"] and values["agent"] not in roles and not (old and old["agent"] == values["agent"]):
             raise ValueError("未知 Agent")
@@ -542,9 +658,9 @@ def configure(items, body, agents):
             profile(values["profile"])
         if not set(values["depends"]) <= set(ids):
             raise ValueError("依赖任务已移除")
-        if old and any(not n.get("resolvedIn") for n in old.get("notes", [])) and values["scope"] != old["scope"]:
+        if old and any(not n.get("resolvedIn") for n in old.get("notes", [])) and (write_paths(values) != write_paths(old) or values["readOnly"] != old.get("readOnly", [])):
             raise ValueError("返工范围须覆盖原批注，请保留原修改范围")
-        if old and old["state"] != "draft" and any(old[k] != v for k,v in values.items()):
+        if old and old["state"] != "draft" and any(old_values[k] != v for k,v in values.items()):
             raise ValueError("仅可编辑草稿，请先退回返工")
         output.append(dict(old or draft(data), **values, id=data["id"]))
     if any((i["state"] != "draft" or i.get("notes")) and i["id"] not in ids for i in items):
@@ -568,13 +684,17 @@ def action(body):
     op = body["op"]
     if op in ("deepseek_status", "deepseek_test", "deepseek_save", "deepseek_clear"):
         return deepseek_connection(body)
+    if op == "probe":
+        with board.database() as db:
+            selection = enabled(db, body["profile"])
+        return probe(selection)
     job = None
     result = {}
     with board.database() as db:
         projects = board.setting(db, "projects", [])
         agents = board.setting(db, "agents", board.DEFAULT_AGENTS)
         if op == "harnesses":
-            return {"harnesses":[dict(id=k, name=v[0]) for k,v in board.plugins().items()]}
+            return {"harnesses":harnesses()}
         if op == "add_model":
             plugin = body.get("plugin")
             if plugin not in board.plugins():
@@ -602,7 +722,11 @@ def action(body):
             board.save_setting(db, "studioDefaults", defaults)
             return {}
         if op == "state":
-            return dict(projects=projects, agents=agents, harnesses=[dict(id=k,name=v[0]) for k,v in board.plugins().items()], archivedAgents=board.setting(db, "archivedAgents", []), profiles=profiles(), flows=flows(db),
+            projects_flows = flows(db)
+            for flow in projects_flows:
+                if "conflicts" not in flow and any("interfaces" in item for item in flow["items"]):
+                    flow["conflicts"] = contracts.compare(flow["items"])
+            return dict(projects=projects, agents=agents, harnesses=harnesses(), archivedAgents=board.setting(db, "archivedAgents", []), profiles=profiles(), flows=projects_flows,
                         disabled=board.setting(db,"studioDisabled",[]), defaults=board.setting(db,"studioDefaults",{}),
                         default=board.setting(db, "planner", "codex/gpt-6.1-terra"))
         if op == "project":
@@ -651,12 +775,20 @@ def action(body):
                 event(flow, "已选择秘书重新解读")
                 job = (plan, fid)
             elif op == "edit" and flow["state"] == "draft":
+                before = contracts.compare(flow["items"])
                 flow["items"] = configure(flow["items"], body, agents)
                 contract = board.required(body["contract"], 8000)
                 if any(i["state"] != "draft" for i in flow["items"]) and contract != flow["contract"]:
                     raise ValueError("已有任务获批，接口约定已锁定")
                 flow["contract"] = contract
+                after = contracts.compare(flow["items"])
+                flow["conflicts"] = after
                 event(flow, "手动指派与任务清单已保存")
+                if after != before:
+                    for issue in after:
+                        event(flow, "审批前接口差异 · " + issue["interface"] + " · " + issue["detail"])
+                    if not after:
+                        event(flow, "已核对修改后的接口声明，先前差异已消除")
             elif op == "approve" and flow["state"] == "draft":
                 item = child(flow, body["child"])
                 if item["state"] != "draft" or not item["agent"] or not item["profile"]:
@@ -665,17 +797,22 @@ def action(body):
                     raise ValueError("请重新指派在岗 Agent，再批准开发")
                 if any(child(flow, d)["state"] != "committed" for d in item["depends"]):
                     raise ValueError("请先审阅并提交上游子任务")
-                enabled(db, item["profile"])
+                selection = enabled(db, item["profile"])
                 repo = flow["project"]
                 if git(repo["path"], "rev-parse", "refs/heads/" + repo["branch"]) != repo["base"]:
                     raise ValueError("目标分支已离开审批基线，请按新基线发起留言")
+                issues = [issue for issue in contracts.compare(flow["items"]) if item["id"] in issue["items"]]
+                if issues and body.get("acceptConflicts") != issues:
+                    raise ValueError("审批前请核对接口冲突，修改约定或确认已了解当前差异")
+                dependencies = [child(flow, d)["commit"] for d in item["depends"]]
+                reference_files(repo["path"], repo["base"], item.get("readOnly", []), dependencies)
                 item.update(state="run", attempt=item["attempt"]+1)
                 agent = next(a for a in agents if a["id"] == item["agent"])
                 default = board.setting(db, "studioDefaults", {}).get(agent["id"], "")
                 item["approval"] = dict(role=dict(agent, defaultProfile=default),
                                         profile=item["profile"], base=flow["project"]["base"],
-                                        scope=item["scope"], goal=item["goal"], contract=flow["contract"],
-                                        dependencies=[child(flow,d)["commit"] for d in item["depends"]],
+                                        **file_policy(item), capabilities=selection["capabilities"], acceptedConflicts=issues, goal=item["goal"], contract=flow["contract"],
+                                        dependencies=dependencies,
                                         version=flow["version"], at=board.stamp())
                 event(item, "已批准，正在准备独立 Git 分支")
                 job = (develop, fid, item["id"])
@@ -700,7 +837,7 @@ def action(body):
                     raise ValueError("工作区已变，请退回后重新审阅")
                 if git(work, "ls-files", "--others", "--exclude-standard"):
                     raise ValueError("工作区出现未审阅的新文件，请重新审阅")
-                git(work, "add", "--", ":(literal)" + item["scope"])
+                git(work, "add", "--update")
                 if item.get("tree") and git(work, "write-tree") != item["tree"]:
                     raise ValueError("提交内容与已审快照不一致，请重新审阅")
                 make_commit(work, "commit", "-m", item["title"])
@@ -716,7 +853,7 @@ def action(body):
                         item["tree"] = git(item["work"], "rev-parse", item["commit"] + "^{tree}")
                     elif item["state"] == "review" and hashlib.sha256(difference(item["work"]).encode()).hexdigest() == item.get("digest"):
                         item["tree"] = snapshot_tree(flow, item)
-                fields = ("approval", "branch", "work", "commit", "session", "digest", "start", "tree")
+                fields = ("approval", "branch", "work", "commit", "session", "digest", "start", "tree", "quota")
                 history = {k: item.pop(k) for k in fields if k in item}
                 item.setdefault("history", []).append(dict(history, log=item.pop("log"), attempt=item["attempt"]))
                 item.update(state="draft", log=[])

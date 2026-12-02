@@ -12,6 +12,18 @@ MAX_PACKAGE = 8 * 1024 * 1024
 MAX_EXPANDED = 32 * 1024 * 1024
 
 
+def capabilities(manifest):
+    defaults = {"connectionTest": "none", "cancel": False, "resume": False, "quotaReport": False}
+    supplied = manifest.get("capabilities", {})
+    if not isinstance(supplied, dict) or supplied.keys() - defaults.keys():
+        raise ValueError("Harness 能力声明无效")
+    result = defaults | supplied
+    if result["connectionTest"] not in ("none", "session", "receipt") or any(
+            type(result[key]) is not bool for key in ("cancel", "resume", "quotaReport")):
+        raise ValueError("Harness 能力声明类型无效")
+    return result
+
+
 def model_id(value):
     if not isinstance(value, str):
         raise ValueError("请填写模型 ID")
@@ -73,6 +85,7 @@ def install(raw, root, bundled):
                 compile(script.read_bytes(), entry, "exec")
             except (ValueError, SyntaxError) as exc:
                 raise ValueError("插件 Python 入口存在语法或编码错误") from exc
+            capabilities(manifest)
             models = manifest.get("models", [])
             if not isinstance(models, list) or any(model_id(value) != value for value in models):
                 raise ValueError("清单中的 models 应为模型 ID 列表")

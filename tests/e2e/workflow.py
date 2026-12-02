@@ -20,7 +20,9 @@ REQUEST = ('为 Signal Shelf 增加项目总览。拆成恰好两项无上游依
            '200 和 {total,active,paused}，保留所有列表筛选和错误响应。'
            '前端只修改 frontend/index.html，保留原有筛选，在 #summary 独立显示'
            '“全部 2 · 进行中 1 · 已暂停 1”，数字来自 GET /api/projects?status=summary；'
-           '统计请求失败显示“统计暂不可用”，列表仍可使用。')
+           '统计请求失败显示“统计暂不可用”，列表仍可使用。双方只读参考对方的上述文件。'
+           '双方各声明一个 summary 接口，前端 consume、后端 provide，路径 /api/projects?status=summary、'
+           '方法 GET、成功状态 200，字段 total、active、paused 均为 integer，errors 均为空数组。')
 
 NOTE = ("统计请求失败后目前只能刷新页面。请在失败提示旁添加 #retry-summary 重试按钮，"
         "点击只重试统计请求；成功后移除按钮，保留现有列表和筛选状态。")
@@ -91,6 +93,13 @@ def exercise(page, url, repo, args):
     if not args.live:
         install_demo(page, url)
     page.goto(url + "studio.html")
+    page.click("#connections")
+    probe = args.frontend if args.live else "demo/frontend"
+    page.select_option("#probeProfile", probe)
+    expect(page.locator("#probeCaps")).to_contain_text("适配器握手")
+    page.click("#probeButton")
+    expect(page.locator("#probeResult")).to_contain_text("通过", timeout=100_000)
+    page.locator("#connectionDialog [data-close]").click()
     page.click("#register")
     page.fill("#path", str(repo))
     page.fill("#test", "python3 check_summary.py")
@@ -101,7 +110,13 @@ def exercise(page, url, repo, args):
     page.click("#send")
     page.wait_for_function("current()?.state === 'draft' || current()?.state === 'plan_error'", timeout=685_000)
     assert page.evaluate("current().state") == "draft", page.evaluate("current().current")
-    print("Secretary returned the plan.", flush=True)
+    initial = page.evaluate("current().items")
+    front = next(i for i in initial if i["scope"].startswith("frontend"))
+    back = next(i for i in initial if i["scope"].startswith("backend"))
+    assert "backend/api.py" in front["readOnly"] and "frontend/index.html" in back["readOnly"]
+    assert [s["role"] for s in front["interfaces"]] == ["consume"]
+    assert [s["role"] for s in back["interfaces"]] == ["provide"]
+    print("Secretary distinguished write paths, read-only references and the two interface roles.", flush=True)
     page.click("[data-op=edit]")
     rows = page.locator("[data-row]")
     expect(rows).to_have_count(2)
@@ -110,6 +125,8 @@ def exercise(page, url, repo, args):
         front = scope.startswith("frontend")
         assert front or scope.startswith("backend"), scope
         role = "frontend" if front else "backend"
+        if front:
+            row.locator('[data-spec=fields]').fill("total:string, active:integer, paused:integer")
         row.locator("[data-field=scope]").fill("frontend/index.html" if front else "backend/api.py")
         row.locator("[data-field=agent]").select_option("writer" if front else "analyst")
         row.locator("[data-field=profile]").select_option(getattr(args, role) if args.live else "demo/" + role)
@@ -117,6 +134,27 @@ def exercise(page, url, repo, args):
             dependency.uncheck()
     page.click("#save")
     page.wait_for_function("!editor.open && !busy && current().items.every(i => i.profile)")
+    warning = page.locator(".contractWarnings").first
+    expect(warning).to_contain_text("total string / integer")
+    if args.workspace:
+        warning.locator("..").screenshot(path=args.workspace / "contract-conflict.png")
+    current_front = next(i for i in page.evaluate("current().items") if i["scope"].startswith("frontend"))
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    page.click(f'#item-{current_front["id"]} [data-op=approve]')
+    assert page.evaluate("current().items.every(i=>i.state==='draft' && !i.branch)")
+    # Verify the server also checks the discrepancy for clients that bypass this dialog.
+    blocked = page.evaluate("""async id=>{
+        try{await api('approve',{id:current().id,child:id,version:current().version});return ''}
+        catch(e){return e.message}
+    }""", current_front["id"])
+    assert "接口冲突" in blocked
+    page.click("[data-op=edit]")
+    for row in page.locator("[data-row]").all():
+        if row.locator("[data-field=scope]").input_value().startswith("frontend"):
+            row.locator('[data-spec=fields]').fill("total:integer, active:integer, paused:integer")
+    page.click("#save")
+    page.wait_for_function("!editor.open && !busy && current().conflicts.length===0")
+    print("Conflict was visible before approval, rejected by the server, then corrected.", flush=True)
     items = page.evaluate("current().items")
     assert len({i["agent"] for i in items}) == len({i["profile"] for i in items}) == 2
     assert all(i["state"] == "draft" and not i.get("branch") for i in items)
@@ -179,6 +217,12 @@ def exercise(page, url, repo, args):
     print("Both rounds reviewed. Backend approval, event log and commit are identical.", flush=True)
     approved = page.evaluate("current().items")
     assert len({i["branch"] for i in approved}) == 2
+    for i in approved:
+        approval = i["approval"]
+        assert approval["readOnly"] and approval["writePaths"] == [i["scope"]]
+        assert git(repo, "diff", "--name-only", i["start"], i["commit"]).splitlines() == approval["writePaths"]
+        assert all(git(repo, "rev-parse", i["start"] + ":" + path) == git(repo, "rev-parse", i["commit"] + ":" + path)
+                   for path in approval["readOnly"])
     assert all(i.get("session") and i["approval"]["profile"] == i["profile"] for i in approved)
     assert git(repo, "rev-parse", "HEAD") == page.evaluate("current().project.base")
     page.click("[data-op=test]")

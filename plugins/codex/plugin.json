@@ -1,1 +1,15 @@
-{"protocol":1,"id":"codex","name":"ChatGPT / Codex","entry":"adapter.py","models":["gpt-6.1-terra"]}
+{
+  "protocol": 1,
+  "id": "codex",
+  "name": "ChatGPT / Codex",
+  "entry": "adapter.py",
+  "models": [
+    "gpt-6.1-terra"
+  ],
+  "capabilities": {
+    "connectionTest": "receipt",
+    "cancel": false,
+    "resume": false,
+    "quotaReport": false
+  }
+}

@@ -40,12 +40,16 @@ function taskCard(f,i){
  if(['review','committed'].includes(i.state))buttons+=button('diff','审 Diff',i.id,i.state==='review');
  if(['draft','tested','failed'].includes(f.state)&&['review','error','committed'].includes(i.state))buttons+=button('revise','退回返工',i.id);
  const previous=(i.history||[]).map(h=>metadata([['分支',h.branch],['提交',h.commit],['会话',h.session]])+approvalDetails(h.approval)).join('');
- const info=metadata([['修改范围',i.scope],['依赖',i.depends.map(d=>f.items.find(j=>j.id===d)?.title).filter(Boolean).join('、')],
+ const issues=(f.conflicts||[]).filter(issue=>issue.items.includes(i.id));
+ const warnings=issues.length?'<aside class="contractWarnings"><b>审批前核对接口冲突</b>'+issues.map(issue=>'<p>'+esc(issue.interface)+' · '+esc(issue.detail)+'</p>').join('')+'</aside>':'';
+ const agreements=(i.interfaces||[]).map(spec=>'<p>'+esc(interfaceSummary(spec))+'</p>').join('');
+ const info=metadata([['额度回报',i.quota?(i.quota.status==='exhausted'?'提供方报告额度不足':'提供方报告请求受限')+' · '+i.quota.at:''],['依赖',i.depends.map(d=>f.items.find(j=>j.id===d)?.title).filter(Boolean).join('、')],
    ['分支',i.branch],['提交',i.commit],['工作区',i.work],['会话',i.session]]);
  return '<section class="card taskCard" tabindex="-1" id="item-'+esc(i.id)+'"><div class="heading"><h3>'+esc(i.title)+'</h3>'+badge(i.state)+'</div>'+
    '<div class="assignment">'+icon('user')+assignee+'<span>'+esc(i.profile||'待选模型')+'</span></div>'+
    '<p class="goal">'+esc(i.goal)+'</p><p class="activity">'+esc(i.current||'等待手动确认')+'</p>'+
-   fold('执行详情',info+(i.state!=='draft'?approvalDetails(i.approval):'')+log(i)+(previous?fold('以往尝试',previous):''))+
+   metadata([['可修改',(i.writePaths||[i.scope]).join('、')],['只读参考',(i.readOnly||[]).join('、')||'无']])+warnings+
+   (agreements?fold('接口约定',agreements):'<small>未声明接口约定</small>')+fold('执行详情',info+(i.state!=='draft'?approvalDetails(i.approval):'')+log(i)+(previous?fold('以往尝试',previous):''))+
    actions(buttons)+'</section>';
 }
 function projectCard(f){
@@ -160,12 +164,57 @@ $('flowPicker').onchange=e=>choose(e.target.value);
 new ResizeObserver(composerState).observe($('secretary'));
 $('default').onclick=()=>act(async()=>{await api('default',{secretary:$('secretary').value});notice('已保存默认秘书')});
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
-function drawRows(){ $('rows').innerHTML=items.map((i,n)=>'<fieldset class="card" data-row="'+n+'" '+(i.state!=='draft'?'disabled':'')+'><legend>子任务 '+(n+1)+'</legend><label>交付物<input data-field="title" value="'+esc(i.title)+'"></label><label>工作说明与验收条件<textarea data-field="goal">'+esc(i.goal)+'</textarea></label><label>允许改动的文件或目录<input data-field="scope" value="'+esc(i.scope)+'"></label><div class="row"><label>指派工位<select data-field="agent">'+opt('','待指派',i.agent)+(i.state!=='draft'&&i.agent&&!data.agents.some(a=>a.id===i.agent)?opt(i.agent,(i.approval?.role?.name||'原执行人')+'（已删除）',i.agent):'')+data.agents.map(a=>opt(a.id,a.name,i.agent)).join('')+'</select></label><label>执行连接与模型<select data-field="profile">'+opt('','选择模型',i.profile)+modelOptions(i.profile)+'</select></label></div><p>依赖上游 '+items.filter(j=>j.id!==i.id).map(j=>'<label class="check"><input type="checkbox" data-dep="'+esc(j.id)+'" '+(i.depends.includes(j.id)?'checked':'')+'>'+esc(j.title)+'</label>').join('')+'</p><button data-remove="'+n+'">移除此项</button></fieldset>').join('')}
-function capture(){document.querySelectorAll('[data-row]').forEach(row=>{const item=items[+row.dataset.row];row.querySelectorAll('[data-field]').forEach(el=>item[el.dataset.field]=el.value);item.depends=[...row.querySelectorAll('[data-dep]:checked')].map(el=>el.dataset.dep)})}
-$('add').onclick=()=>{capture();items.push({id:crypto.randomUUID(),title:'新子任务',scope:'',goal:'',state:'draft',agent:'',profile:'',depends:[]});drawRows()};
-$('rows').onclick=e=>{if(e.target.dataset.remove===undefined)return;capture();const [old]=items.splice(+e.target.dataset.remove,1);items.forEach(i=>i.depends=i.depends.filter(id=>id!==old.id));drawRows()};
+function fieldPairs(fields){
+ return Object.entries(fields||{}).map(([key,type])=>key+':'+type).join(', ');
+}
+function interfaceSummary(s){
+ return [s.role==='consume'?'调用':'提供',s.key,s.method+' '+s.path,String(s.status),
+   fieldPairs(s.fields),s.errors?.length?'错误 '+s.errors.join(', '):''].filter(Boolean).join(' · ');
+}
+function interfaceEditor(s,index){
+ const input=(key,label,value)=>`<label>${label}<input data-spec="${key}" value="${esc(value)}"></label>`;
+ return `<div class="interfaceEditor" data-interface="${index}"><div class="row">
+   ${input('key','接口名称',s.key)}<label>此任务<select data-spec="role">${opt('consume','调用接口',s.role)}${opt('provide','提供接口',s.role)}</select></label></div>
+   <div class="row">${input('method','请求方法',s.method)}${input('path','接口路径',s.path)}</div>
+   ${input('fields','响应字段（字段名:类型，逗号分隔）',fieldPairs(s.fields))}
+   <div class="row">${input('status','成功状态码',s.status)}${input('errors','错误状态码（逗号分隔）',(s.errors||[]).join(', '))}</div>
+   <button type="button" data-drop-interface="${index}">移除此接口</button></div>`;
+}
+const lines=value=>value.split('\n').map(v=>v.trim()).filter(Boolean);
+const commaList=value=>value.split(/[,，]/).map(v=>v.trim()).filter(Boolean);
+function readInterface(el){
+ const field=key=>el.querySelector('[data-spec="'+key+'"]').value.trim();
+ const pairs=commaList(field('fields')).map(pair=>pair.split(/[:：]/).map(v=>v.trim()));
+ if(pairs.some(pair=>pair.length!==2||!pair[0]||!pair[1])||new Set(pairs.map(pair=>pair[0])).size!==pairs.length){
+   throw Error('响应字段请按「名称:类型」填写，每个字段只填写一次');
+ }
+ const fields=Object.fromEntries(pairs);
+ return {key:field('key'),role:field('role'),method:field('method'),path:field('path'),status:Number(field('status')),
+   errors:commaList(field('errors')).map(Number),fields};
+}
+function drawRows(){ $('rows').innerHTML=items.map((i,n)=>'<fieldset class="card" data-row="'+n+'" '+(i.state!=='draft'?'disabled':'')+'><legend>子任务 '+(n+1)+'</legend><label>交付物<input data-field="title" value="'+esc(i.title)+'"></label><label>工作说明与验收条件<textarea data-field="goal">'+esc(i.goal)+'</textarea></label><label>可修改文件或目录（每行一项）<textarea data-field="scope">'+esc((i.writePaths||[i.scope]).join('\n'))+'</textarea></label><label>只读参考文件（每行一项）<textarea data-field="readOnly">'+esc((i.readOnly||[]).join('\n'))+'</textarea></label><h3>接口约定</h3>'+(i.interfaces||[]).map(interfaceEditor).join('')+'<button type="button" data-add-interface>添加接口</button><div class="row"><label>指派工位<select data-field="agent">'+opt('','待指派',i.agent)+(i.state!=='draft'&&i.agent&&!data.agents.some(a=>a.id===i.agent)?opt(i.agent,(i.approval?.role?.name||'原执行人')+'（已删除）',i.agent):'')+data.agents.map(a=>opt(a.id,a.name,i.agent)).join('')+'</select></label><label>执行连接与模型<select data-field="profile">'+opt('','选择模型',i.profile)+modelOptions(i.profile)+'</select></label></div><p>依赖上游 '+items.filter(j=>j.id!==i.id).map(j=>'<label class="check"><input type="checkbox" data-dep="'+esc(j.id)+'" '+(i.depends.includes(j.id)?'checked':'')+'>'+esc(j.title)+'</label>').join('')+'</p><button data-remove="'+n+'">移除此项</button></fieldset>').join('')}
+function capture(){document.querySelectorAll('[data-row]').forEach(row=>{const item=items[+row.dataset.row];row.querySelectorAll('[data-field]').forEach(el=>item[el.dataset.field]=el.value);item.writePaths=lines(item.scope);item.scope=item.writePaths[0]||'';item.readOnly=lines(item.readOnly);item.interfaces=[...row.querySelectorAll('[data-interface]')].map(readInterface);item.depends=[...row.querySelectorAll('[data-dep]:checked')].map(el=>el.dataset.dep)})}
+function captureDraft(){try{capture();return true}catch(error){notice(error.message);return false}}
+$('add').onclick=()=>{if(!captureDraft())return;items.push({id:crypto.randomUUID(),title:'新子任务',scope:'',goal:'',state:'draft',agent:'',profile:'',depends:[]});drawRows()};
+$('rows').onclick=e=>{
+ const button=e.target.closest('[data-add-interface],[data-drop-interface]');
+ if(button){
+   if(!captureDraft())return;
+   const specs=items[Number(button.closest('[data-row]').dataset.row)].interfaces;
+   if(button.hasAttribute('data-add-interface'))specs.push({role:'consume',key:'',method:'GET',path:'/',status:200,fields:{},errors:[]});
+   else specs.splice(Number(button.dataset.dropInterface),1);
+   drawRows();return;
+ }
+ if(e.target.dataset.remove===undefined||!captureDraft())return;const [old]=items.splice(+e.target.dataset.remove,1);items.forEach(i=>i.depends=i.depends.filter(id=>id!==old.id));drawRows()};
 $('save').onclick=()=>act(async()=>{capture();await api('edit',{...editing,items,contract:$('contract').value});$('editor').close()});
 $('flow').onclick=e=>{const b=e.target.closest('[data-op]');if(!b)return;const f=current(),op=b.dataset.op,cid=b.dataset.id,body={id:f.id,version:f.version,child:cid};
+ if(op==='approve'){
+   const issues=(f.conflicts||[]).filter(issue=>issue.items.includes(cid));
+   if(issues.length){
+     if(!window.confirm('当前接口约定有差异。确认仍按此版本批准？\n'+issues.map(c=>c.interface+' · '+c.detail).join('\n')))return;
+     body.acceptConflicts=issues;
+   }
+ }
  if(op==='edit'){editing=body;items=structuredClone(f.items);$('contract').value=f.contract;$('contract').disabled=f.items.some(i=>i.state!=='draft');drawRows();show('editor');return}
  act(async()=>{if(op==='diff')await openDiff(f,cid);else await api(op,['retry_plan','replan'].includes(op)?{...body,secretary:$('secretary').value}:body)});
 };
@@ -252,9 +301,31 @@ $('review').addEventListener('close',()=>{
 $('confirm').onclick=()=>act(async()=>{await api(reviewing.child?'commit':'merge',reviewRequest());$('review').close()});
 (async function poll(){try{if(!busy)await refresh()}catch(e){notice(e.message)}finally{setTimeout(poll,1100)}})();
 
+function drawProbes(){
+ const select=$('probeProfile'),saved=select.value;
+ select.innerHTML=modelOptions(saved);
+ const model=data.profiles.find(p=>p.id===select.value);
+ const plugin=data.harnesses.find(p=>p.id===model?.plugin);
+ $('probeCaps').textContent=plugin?harnessManager.describe(plugin):'暂无连接';
+ $('probeButton').disabled=!plugin||plugin.capabilities.connectionTest==='none';
+ $('probeResult').textContent='';
+}
+$('probeProfile').onchange=drawProbes;
+$('probeButton').onclick=async()=>{
+ const select=$('probeProfile'),btn=$('probeButton');
+ btn.disabled=true;select.disabled=true;
+ const id=select.value;
+ $('probeResult').textContent='正在测试…';
+ try{
+   const reply=await api('probe',{profile:id});
+   if(select.value===id)$('probeResult').textContent=(reply.ok?'通过':'失败')+' · '+reply.message;
+ }catch(error){$('probeResult').textContent=error.message}
+ finally{select.disabled=false;btn.disabled=false}
+};
 let previousConnections;
 $('connections').onclick=()=>{
  previousConnections={previousDefaults:structuredClone(data.defaults),previousDisabled:[...data.disabled]};
+ drawProbes();
  const plugins=data.harnesses.map(p=>p.id);
  $('channels').innerHTML=plugins.map(p=>'<label class="check"><input type="checkbox" data-channel="'+esc(p)+'" '+(!data.disabled?.includes(p)?'checked':'')+'>'+esc(p)+'</label>').join('');
  $('preferences').innerHTML=data.agents.map(a=>'<label>'+esc(a.name)+'<select data-pref="'+esc(a.id)+'">'+opt('','派单时选择',data.defaults?.[a.id])+modelOptions(data.defaults?.[a.id])+'</select></label>').join('');
@@ -298,7 +369,7 @@ $('clearDeepseek').onclick=()=>deepseekAction('deepseek_clear');
 $('connectionDialog').addEventListener('close',()=>{$('deepseekKey').value=''});
 
 $('manageHarness').onclick=()=>harnessManager.open(async()=>{
- await refresh(true);
+ await refresh(true);drawProbes();
  for(const p of data.harnesses){
    if([...$('channels').querySelectorAll('[data-channel]')].some(el=>el.dataset.channel===p.id))continue;
    const label=document.createElement('label');label.className='check';
