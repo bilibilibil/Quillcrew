@@ -1,0 +1,1 @@
+{"protocol":1,"id":"demo","name":"离线演示","entry":"adapter.py","models":["planner","frontend","backend"]}

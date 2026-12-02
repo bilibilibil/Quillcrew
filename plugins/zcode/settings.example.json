@@ -1,0 +1,5 @@
+{
+  "provider": "zai-api",
+  "model": "GLM-5.4",
+  "reasoning": "enabled"
+}

@@ -1,0 +1,170 @@
+"""Exercise the project collaboration UI against a fresh server and Git repository."""
+import argparse
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
+from io import BytesIO
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+from zipfile import ZipFile
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+REQUEST = ('为 Signal Shelf 增加项目总览。拆成恰好两项无上游依赖的并行任务。'
+           '后端只修改 backend/api.py，projects("summary") 根据现有 PROJECTS 动态返回 '
+           '200 和 {total,active,paused}，保留所有列表筛选和错误响应。'
+           '前端只修改 frontend/index.html，保留原有筛选，在 #summary 独立显示'
+           '“全部 2 · 进行中 1 · 已暂停 1”，数字来自 GET /api/projects?status=summary；'
+           '统计请求失败显示“统计暂不可用”，列表仍可使用。')
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+@contextmanager
+def server(folder):
+    env = dict(os.environ, AI_BOARD_DATA_DIR=str(folder))
+    proc = subprocess.Popen([sys.executable, "-u", "server.py", "--port", "0"], cwd=ROOT,
+                            env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        address = proc.stdout.readline().strip()
+        if not re.fullmatch(r"http://127\.0\.0\.1:[1-9]\d*/", address):
+            raise RuntimeError("Quillcrew did not start")
+        yield address
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        proc.stdout.close()
+
+
+def install_demo(page, url):
+    package = BytesIO()
+    with ZipFile(package, "w") as archive:
+        for name in ("adapter.py", "plugin.json"):
+            archive.write(ROOT / "examples/offline-harness" / name, name)
+    reply = page.request.post(url + "api/plugins/install", data=package.getvalue(),
+                              headers={"Origin": url.rstrip("/"), "Content-Type": "application/zip"})
+    assert reply.ok, reply.text()
+
+
+def verify_page(page, repo):
+    # Serve the merged page with its actual API. Override only the error-case request.
+    sys.path.insert(0, str(repo))
+    try:
+        from app import Handler
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+            worker = threading.Thread(target=http.serve_forever, daemon=True)
+            worker.start()
+            try:
+                page.goto(f"http://127.0.0.1:{http.server_port}/")
+                expect(page.locator("#summary")).to_have_text(re.compile(r"全部\s*2\s*·\s*进行中\s*1\s*·\s*已暂停\s*1"))
+                page.select_option("#status", "active")
+                expect(page.locator("#projects li")).to_have_text(["Cedar"])
+                page.route("**/api/projects?status=summary", lambda route: route.fulfill(status=503))
+                page.reload()
+                expect(page.locator("#summary")).to_contain_text("统计暂不可用")
+                expect(page.locator("#projects li")).to_have_count(2)
+            finally:
+                http.shutdown()
+                worker.join()
+    finally:
+        sys.path.pop(0)
+
+
+def exercise(page, url, repo, args):
+    if not args.live:
+        install_demo(page, url)
+    page.goto(url + "studio.html")
+    page.click("#register")
+    page.fill("#path", str(repo))
+    page.fill("#test", "python3 check_summary.py")
+    page.click("#projectForm .primary")
+    expect(page.locator("#projectDialog")).not_to_be_visible()
+    page.select_option("#secretary", args.secretary if args.live else "demo/planner")
+    page.fill("#message", REQUEST)
+    page.click("#send")
+    page.wait_for_function("current()?.state === 'draft' || current()?.state === 'plan_error'", timeout=685_000)
+    assert page.evaluate("current().state") == "draft", page.evaluate("current().current")
+    print("Secretary returned the plan.", flush=True)
+    page.click("[data-op=edit]")
+    rows = page.locator("[data-row]")
+    expect(rows).to_have_count(2)
+    for row in rows.all():
+        scope = row.locator("[data-field=scope]").input_value()
+        front = scope.startswith("frontend")
+        assert front or scope.startswith("backend"), scope
+        role = "frontend" if front else "backend"
+        row.locator("[data-field=scope]").fill("frontend/index.html" if front else "backend/api.py")
+        row.locator("[data-field=agent]").select_option("writer" if front else "analyst")
+        row.locator("[data-field=profile]").select_option(getattr(args, role) if args.live else "demo/" + role)
+        for dependency in row.locator("[data-dep]").all():
+            dependency.uncheck()
+    page.click("#save")
+    page.wait_for_function("!editor.open && !busy && current().items.every(i => i.profile)")
+    items = page.evaluate("current().items")
+    assert len({i["agent"] for i in items}) == len({i["profile"] for i in items}) == 2
+    assert all(i["state"] == "draft" and not i.get("branch") for i in items)
+    for item in items:
+        page.click(f'#item-{item["id"]} [data-op=approve]')
+        page.wait_for_function("id => !busy && current().items.find(i=>i.id===id).state !== 'draft'", arg=item["id"])
+    for index, item in enumerate(items):
+        page.click(f'#item-{item["id"]} .assigneeLink')
+        expect(page.locator("#originCard h3")).to_have_text(item["title"])
+        expect(page.locator("#originCard p")).not_to_be_empty()
+        if args.screenshot and index == 0:
+            page.locator(".officeRoom").first.screenshot(path=args.screenshot, animations="disabled")
+        page.wait_for_function("""id => backendState?.officeTasks.some(i=>i.id===id && ['review','error'].includes(i.state))""",
+                               arg=item["id"], timeout=685_000)
+        assert page.locator("#originCard a.primary").count(), page.locator("#originCard p").inner_text()
+        page.click("#originCard a.primary")
+        expect(page.locator("#review[open] #patch")).to_contain_text(item["scope"])
+        page.click("#confirm")
+        page.wait_for_function("id => !busy && current().items.find(i=>i.id===id).state==='committed'", arg=item["id"])
+        print(f'Reviewed {item["scope"]} from {item["profile"]}.', flush=True)
+    approved = page.evaluate("current().items")
+    assert len({i["branch"] for i in approved}) == 2
+    assert all(i.get("session") and i["approval"]["profile"] == i["profile"] for i in approved)
+    assert git(repo, "rev-parse", "HEAD") == page.evaluate("current().project.base")
+    page.click("[data-op=test]")
+    page.wait_for_function("['tested','failed'].includes(current()?.state)")
+    assert page.evaluate("current().state") == "tested", page.evaluate("current().output")
+    page.click('[data-op=diff][data-id=""]')
+    for item in items:
+        expect(page.locator("#patch")).to_contain_text(item["scope"])
+    page.click("#confirm")
+    page.wait_for_function("current()?.state === 'done'")
+    assert git(repo, "rev-parse", "main") == page.evaluate("current().head")
+    assert git(repo, "status", "--porcelain") == ""
+    verify_page(page, repo)
+    print("Accepted and merged to main. Summary, filter and service failure verified in Chromium.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="use authenticated model CLIs; may consume quota")
+    parser.add_argument("--secretary", default="codex/gpt-6.1-terra")
+    parser.add_argument("--frontend", default="zcode/" + os.getenv("BOARD_GLM_MODEL", "GLM-5.4"))
+    parser.add_argument("--backend", default="deepseek/headless-default")
+    parser.add_argument("--screenshot", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        repo = Path(temp).resolve() / "Signal Shelf"
+        subprocess.run([sys.executable, str(ROOT / "scripts/init_example.py"), str(repo)], check=True)
+        with server(repo.parent / "data") as url, sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.getenv("QUILLCREW_BROWSER_CHANNEL"))
+            try:
+                page = browser.new_page(viewport={"width": 1360, "height": 900})
+                page.set_default_timeout(15000)
+                exercise(page, url, repo, args)
+            finally:
+                browser.close()
+
+
+if __name__ == "__main__":
+    main()

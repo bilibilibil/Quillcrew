@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Quillcrew · 同砚工作台</title><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="agents.css"><link rel="stylesheet" href="office.css"></head><body>
+<div class="app"><aside class="side"><div class="brand"><span class="brandMark" data-icon="bubble"></span>Quillcrew<span class="mobileBrand" id="mobileMode">交互原型</span></div><div><p class="navTitle">工作空间</p><nav class="nav" id="nav" aria-label="任务视图"></nav></div><div class="bottom"><span class="avatar" data-icon="user"></span><div>个人空间<small>本机工作区</small></div></div></aside>
+<main class="main"><div class="bar"><div class="crumb"><span data-icon="panel"></span>个人空间 <span>›</span> <b id="currentView">工作台</b></div><div class="demo"><i class="dot"></i><span id="modeLabel">交互原型</span><a id="liveLink" class="secondary" href="http://127.0.0.1:8770/?view=office">打开真实工作区</a><a id="studioLink" class="secondary" href="/studio.html" hidden>项目协作</a><button id="pluginSettings" class="secondary hidden">执行插件</button></div></div><div class="content"><header class="hero"><div class="scenery" aria-hidden="true"><i class="sun"></i><i class="hill"></i><i class="hill h2"></i><i class="hill h3"></i></div><small id="date"></small><h1 id="title">我的工作台</h1><p id="subtitle"></p></header>
+<section id="office" class="hidden" aria-label="办公室">
+<header class="officeHeading"><div><h1>Agent 办公室</h1><p id="officeStatus"></p></div><div class="actions"><button class="secondary" id="pastAgents" hidden>已删除 Agent 的记录</button><button class="primary" id="hire">＋ 创建 Agent</button></div></header>
+<div class="officeRoom"><div class="roomBar"><strong id="roomName"></strong><div><button id="prevRoom" aria-label="上一间办公室">‹</button><button id="nextRoom" aria-label="下一间办公室">›</button></div></div>
+<div class="floor"><canvas id="scene" width="384" height="214" aria-hidden="true"></canvas><div id="stations"></div><div id="deskPeek" class="deskPeek" role="status" aria-live="polite" hidden></div></div></div>
+<section id="originCard" aria-label="关联子任务" hidden></section>
+<section id="inspector" aria-label="工位详情"></section></section>
+<section id="team" aria-label="Agent 工作动态">
+<div class="teamHead"><div><h2>Agent 工作动态</h2><p id="teamCount"></p></div><button id="newAgent" class="secondary">＋ 创建 Agent</button></div>
+<div id="agentList"></div></section>
+<button id="mobilePlugins" class="secondary mobilePlugin hidden">执行插件</button>
+<form class="composer" id="composer"><label class="heading" for="message"><span data-icon="pen"></span>写留言</label><textarea rows="2" maxlength="2000" id="message" placeholder="有什么需要秘书帮你处理？"></textarea><div class="composerFoot"><span class="actor"><span data-icon="spark"></span>ChatGPT 秘书</span><div class="actionsLeft"><label id="attachLabel" class="secondary hidden" for="attachments" tabindex="0">添加文本附件</label><input id="attachments" class="visuallyHidden" type="file" multiple accept=".txt,.md,.csv,.json,.log" tabindex="-1"><button class="primary" disabled id="send">发送留言 ↑</button></div></div><p id="attachmentNames" class="quiet hidden"></p></form>
+<h2 class="sectionTitle" id="section"></h2><section class="queue" id="queue" aria-label="任务列表"></section></div></main></div>
+<dialog id="editor"><form id="editForm"><h2>修改任务卡</h2><label>执行说明<textarea id="instruction" required maxlength="2000" rows="4"></textarea></label><label>执行 Agent<select id="executor"></select></label><label>优先级<select id="priority"><option>P1 优先</option><option>P2 常规</option><option>P3 待排期</option></select></label><div class="actions"><button type="button" class="secondary" id="cancel">取消</button><button class="primary">保存修改</button></div></form></dialog><dialog id="agentDialog" aria-labelledby="agentHeading"><form id="agentForm">
+<h2 id="agentHeading">创建 Agent</h2><label>名称<input id="agentName" maxlength="28" required placeholder="例如：数据分析师"></label>
+<label>工作类型<select id="agentType"><option value="analysis">分析研究</option><option value="writing">文档整理</option><option value="coding">开发实现</option></select></label>
+<label>职责说明<textarea id="agentBrief" rows="3" maxlength="320" required placeholder="这个 Agent 负责什么？"></textarea></label>
+<label id="agentModelField" hidden>默认模型<select id="agentModel"></select></label><button type="button" id="agentHarness" class="secondary hidden">安装插件或填写模型 ID</button><label id="skillsField" class="hidden">技能 <input id="agentSkills" maxlength="270" placeholder="例如：表格分析、结论核验"></label>
+<p class="quiet" id="agentHint">执行模型使用 ZCode / GLM，由 ChatGPT 秘书解读留言并提交审批。</p>
+<div class="actions"><button type="button" class="secondary" id="cancelAgent">取消</button><button class="primary" id="saveAgent">创建 Agent</button></div></form></dialog>
+<dialog id="removeDialog" aria-labelledby="removeTitle"><h2 id="removeTitle">删除 Agent</h2><p id="removeMessage" role="status"></p><div class="actions"><button class="secondary" id="cancelRemove" autofocus>取消</button><button class="removeButton" id="confirmRemove">确认删除</button></div></dialog>
+<dialog id="historyDialog" aria-labelledby="pastTitle"><h2 id="pastTitle">已删除 Agent 的记录</h2><label>原执行人<select id="pastSelect"></select></label><div id="pastRecords" aria-live="polite"></div><div class="actions"><button class="secondary" id="closePast">关闭</button></div></dialog>
+<dialog id="pluginsDialog" aria-labelledby="pluginsTitle"><form id="pluginsForm">
+<h2 id="pluginsTitle">执行插件</h2><button type="button" id="pluginHarness" class="secondary">安装插件或填写模型 ID</button><label>当前插件<select id="pluginSelect"></select></label>
+<p class="quiet">启用后，新审批的任务将交给所选插件。</p>
+<div class="actions"><button type="button" class="secondary" id="closePlugins">取消</button><button class="primary">保存</button></div>
+</form></dialog>
+<div id="notice" class="notice hidden" role="status"></div>
+<script src="workspace-icons.js"></script><script>
+const $=id=>document.getElementById(id);
+
+const views=[['all','工作台','grid'],['wait','等我处理','inbox'],['run','执行中','run'],['done','已完成','check'],['team','Agent','user'],['office','办公室','grid']];
+const stateNames={planning:'秘书解读中',plan_error:'解读失败',clarify:'待补充',connecting:'连接中',exec_error:'执行失败',returned:'已退回',wait:'待审批',run:'执行中',review:'待验收',done:'已完成'};
+const tasks=[
+{id:1,title:'整理周报，生成会议简报',raw:'明天下午开会要用，帮我把三份周报合成一页，列出进展、风险和待拍板事项。',plan:'汇总三份周报，按进展、风险、待拍板事项整理为一页会议简报，并为每项标注来源。',priority:'P1 优先',reason:'明天下午会议前使用',scope:'本地写入',out:'会议简报.md',state:'wait',time:'09:42',icon:'file',color:''},
+{id:2,title:'整理设计评审反馈',raw:'把设计评审里的反馈归类，列出需要改动的地方。',plan:'按页面归类评审意见，合并重复反馈并列出修改清单。',priority:'P2 常规',reason:'按常规顺序处理',scope:'本地写入',out:'评审反馈.md',state:'wait',time:'09:18',icon:'folder',color:'apricot'},
+{id:3,title:'汇总本周项目进展',raw:'把本周的项目记录整理成进展摘要。',plan:'提取项目进展、负责人和下一步计划，生成摘要。',priority:'P2 常规',reason:'按常规顺序处理',scope:'本地写入',out:'项目进展.md',state:'run',time:'08:55',icon:'run',color:'mint'},
+{id:4,title:'提取上次会议的行动项',raw:'帮我从会议纪要里整理行动项。',plan:'从示例纪要中整理负责人和完成日期。',priority:'P2 常规',reason:'常规整理',scope:'本地写入',out:'会议行动项.md',state:'done',time:'08:30',icon:'check',color:'mint'}];
+</script><script src="harness-manager.js"></script><script src="agent-config.js"></script><script src="office.js"></script><script src="agents.js"></script></body></html>

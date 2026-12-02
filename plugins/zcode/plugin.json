@@ -1,0 +1,6 @@
+{
+  "protocol": 1,
+  "id": "zcode",
+  "name": "ZCode / GLM",
+  "entry": "adapter.py"
+}

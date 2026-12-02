@@ -1,0 +1,38 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Quillcrew · 项目协作</title><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="studio.css"></head><body>
+<div class="app">
+<aside class="side">
+  <a class="brand" href="/"><span class="brandMark" data-icon="bubble"></span>Quillcrew</a>
+  <div><p class="navTitle">工作空间</p><nav class="nav" aria-label="工作空间">
+    <a href="/"><span data-icon="grid"></span>工作台</a><a href="/studio.html" aria-current="page"><span data-icon="folder"></span>项目协作</a><a href="/?view=office"><span data-icon="user"></span>办公室</a>
+  </nav></div>
+  <section class="sideHistory"><p class="navTitle">项目留言</p><div id="history"></div></section>
+  <div class="bottom"><span class="avatar" data-icon="user"></span><div>个人空间<small>本机工作区</small></div></div>
+</aside>
+<main class="main">
+  <div class="bar"><div class="crumb"><span data-icon="panel"></span>个人空间 <span>›</span> <b>项目协作</b></div><div class="demo"><i class="dot"></i>本机工作区</div></div>
+  <div class="content">
+    <header class="hero"><div class="scenery" aria-hidden="true"><i class="sun"></i><i class="hill"></i><i class="hill h2"></i><i class="hill h3"></i></div>
+      <h1>项目协作</h1><p id="studioCounts"></p>
+      <div class="heroActions"><button class="secondary" id="connections">工位与连接</button><button class="secondary" id="register">＋ 登记项目</button></div>
+    </header>
+    <section class="composer" aria-labelledby="composeTitle">
+      <label class="heading" id="composeTitle" for="message"><span data-icon="pen"></span>写项目留言</label>
+      <textarea id="message" maxlength="5000" aria-label="项目留言" placeholder="写下目标和验收条件…" rows="2"></textarea>
+      <div class="composeFields">
+        <label>本地项目<select id="project"></select></label>
+        <div class="secretaryField"><div><label for="secretary">秘书连接</label><button type="button" id="default">设为默认秘书</button></div><select id="secretary"></select><small id="fullModel" hidden></small></div>
+        <button class="primary" id="send" disabled>发送给秘书</button>
+      </div>
+    </section>
+    <div class="sectionHead"><h2 class="sectionTitle">项目进展</h2><select id="flowPicker" aria-label="切换项目留言" hidden></select></div>
+    <div id="flow"></div><p id="empty" class="empty" hidden>选择项目和秘书，发送第一条项目留言。</p>
+  </div>
+</main></div>
+<dialog id="projectDialog"><form id="projectForm"><h2>登记本地项目</h2><label>Git 仓库根目录<input id="path" required placeholder="/Users/…/my-project"></label><label>联调命令<input id="test" required value="python3 -m unittest discover -s tests"></label><p>命令在独立联调工作区执行。审批卡将显示目标分支和基线。</p><footer><button type="button" data-close>取消</button><button class="primary">保存项目</button></footer></form></dialog>
+<dialog id="connectionDialog"><h2>工位与连接</h2><button id="manageHarness">安装插件或填写模型 ID</button><h3>启用项目插件</h3><div id="channels"></div><section id="deepseekConfig" class="card"><h3>DeepSeek Harness</h3><p id="credentialSource"></p>
+<label>专用 API Key<input type="password" id="deepseekKey" autocomplete="new-password" spellcheck="false" maxlength="4096" placeholder="使用 Harness 已有凭据时可留空"></label>
+<div class="actions"><button type="button" id="clearDeepseek" hidden>移除专用密钥</button><button type="button" id="saveDeepseek">保存到钥匙串</button><button type="button" id="testDeepseek">测试连接</button></div>
+<p id="deepseekResult" role="status" aria-live="polite"></p></section><h3>工位的默认模型</h3><div id="preferences"></div><footer><button data-close>取消</button><button class="primary" id="saveConnections">保存配置</button></footer></dialog>
+<dialog id="editor"><h2>拆分与手动指派</h2><label>共同接口与验收约定<textarea id="contract"></textarea></label><div id="rows"></div><button id="add">＋ 子任务</button><footer><button data-close>取消</button><button class="primary" id="save">保存指派</button></footer></dialog>
+<dialog id="review"><h2 id="diffTitle">审阅变更</h2><pre id="patch"></pre><footer><button data-close>关闭</button><button id="confirm" class="primary">确认本地提交</button></footer></dialog>
+<p id="notice" role="status" hidden></p><script src="workspace-icons.js"></script><script src="harness-manager.js"></script><script src="agent-config.js"></script><script src="studio.js"></script></body></html>

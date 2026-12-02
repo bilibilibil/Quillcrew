@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+.local/
+本机数据/
+settings.local.json
+*.db
+*.sqlite*
+*.log
+*.pem
+*.key
+.credentials.yaml

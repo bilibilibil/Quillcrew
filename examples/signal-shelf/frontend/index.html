@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signal Shelf</title>
+</head>
+<body>
+  <h1>项目架</h1>
+  <label for="status">项目状态</label>
+  <select id="status">
+    <option value="">全部</option>
+    <option value="active">active</option>
+    <option value="paused">paused</option>
+  </select>
+  <ul id="projects" aria-live="polite"></ul>
+  <script>
+    const statusSelect = document.getElementById('status');
+    const list = document.getElementById('projects');
+    let latestRequest = 0;
+
+    function renderNames(projects) {
+      const fragment = document.createDocumentFragment();
+      for (const project of projects) {
+        const li = document.createElement('li');
+        li.textContent = project.name;
+        fragment.appendChild(li);
+      }
+      list.replaceChildren(fragment);
+    }
+
+    function renderError() {
+      const li = document.createElement('li');
+      li.textContent = '项目加载失败，请稍后重试。';
+      list.replaceChildren(li);
+    }
+
+    async function loadProjects(status) {
+      const request = ++latestRequest;
+      try {
+        const response = await fetch('/api/projects?status=' + encodeURIComponent(status));
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        const projects = await response.json();
+        // 切换后仍在途的旧请求，返回时直接丢弃
+        if (request !== latestRequest) return;
+        renderNames(projects);
+      } catch (error) {
+        if (request !== latestRequest) return;
+        renderError();
+      }
+    }
+
+    statusSelect.addEventListener('change', () => loadProjects(statusSelect.value));
+    loadProjects(statusSelect.value);
+  </script>
+</body>
+</html>
