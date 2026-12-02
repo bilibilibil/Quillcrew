@@ -34,5 +34,7 @@
 <div class="actions"><button type="button" id="clearDeepseek" hidden>移除专用密钥</button><button type="button" id="saveDeepseek">保存到钥匙串</button><button type="button" id="testDeepseek">测试连接</button></div>
 <p id="deepseekResult" role="status" aria-live="polite"></p></section><h3>工位的默认模型</h3><div id="preferences"></div><footer><button data-close>取消</button><button class="primary" id="saveConnections">保存配置</button></footer></dialog>
 <dialog id="editor"><h2>拆分与手动指派</h2><label>共同接口与验收约定<textarea id="contract"></textarea></label><div id="rows"></div><button id="add">＋ 子任务</button><footer><button data-close>取消</button><button class="primary" id="save">保存指派</button></footer></dialog>
-<dialog id="review"><h2 id="diffTitle">审阅变更</h2><pre id="patch"></pre><footer><button data-close>关闭</button><button id="confirm" class="primary">确认本地提交</button></footer></dialog>
+<dialog id="review"><h2 id="diffTitle">审阅变更</h2><label id="roundField" hidden>比较范围<select id="reviewRound"></select></label><pre id="patch"></pre>
+<form id="noteForm" hidden><label><span id="noteAnchor"></span><textarea id="noteText" maxlength="2000" rows="2" required placeholder="希望负责人怎样修改？"></textarea></label><button type="submit">保存批注</button></form>
+<section id="reviewNotes"></section><footer><button data-close>关闭</button><button id="reviseReview" hidden>退回该子任务返工</button><button id="confirm" class="primary">确认本地提交</button></footer></dialog>
 <p id="notice" role="status" hidden></p><script src="workspace-icons.js"></script><script src="harness-manager.js"></script><script src="agent-config.js"></script><script src="studio.js"></script></body></html>

@@ -113,6 +113,55 @@ class ProjectFlow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.send("merge")
 
+    def test_notes_are_anchored_to_frozen_deliveries(self):
+        cid = self.ids[0]
+        self.deliver(0)
+        first = self.send("diff", child=cid)
+        row, anchor = next((r, a) for r, a in first["anchors"].items() if a["side"] == "new")
+        self.assertEqual((anchor["path"], anchor["line"]), ("web/old.txt", 1))
+        args = dict(child=cid, row=row, attempt=1, digest=first["digest"], text="Please capitalize")
+        for invalid in (dict(row=0), dict(attempt=2), dict(digest="stale")):
+            with self.assertRaises(ValueError):
+                self.send("note", **(args | invalid))
+        self.send("note", **args)
+        with self.assertRaisesRegex(ValueError, "批注"):
+            self.send("commit", child=cid)
+        original = self.flow()["items"][0]
+        # An unrelated local edit must not rewrite a saved review or seed a retry.
+        Path(original["work"], "web/old.txt").write_text("external")
+        self.assertEqual(self.send("diff", child=cid)["digest"], first["digest"])
+        self.send("revise", child=cid)
+        self.send("approve", child=cid)
+        fn, *job_args = self.jobs.pop()
+        with patch.object(studio, "call_model", return_value={"files": [
+                {"path": "web/old.txt", "content": "NEW"}]}) as model:
+            fn(*job_args)
+            request = json.loads(model.call_args.args[1].rsplit("\n", 1)[1])
+        self.assertEqual(request["files"]["web/old.txt"], "new\n")
+        self.assertEqual(request["reviewNotes"][0]["code"], "new")
+        self.assertEqual(self.send("diff", child=cid, attempt=1), first)
+        delta = self.send("diff", child=cid, attempt=2, mode="changes")
+        self.assertIn("-new\n+NEW", delta["diff"])
+        with self.assertRaisesRegex(ValueError, "批注"):
+            self.send("commit", child=cid)
+        self.send("resolve_note", child=cid, attempt=2, note=original["notes"][0]["id"])
+        self.send("commit", child=cid)
+
+    def test_inbox_only_offers_actionable_project_tasks(self):
+        tasks = self.flow()["items"]
+        tasks[1]["depends"] = [self.ids[0]]
+        self.send("edit", items=tasks, contract="shared")
+        def kinds():
+            return [r["kind"] for r in server.snapshot()["attention"]]
+        self.assertEqual(kinds(), ["待我审批"])
+        self.deliver(0)
+        self.assertEqual(kinds(), ["待审 Diff"])
+        self.send("commit", child=self.ids[0])
+        self.assertEqual(kinds(), ["待我审批"])
+        self.send("approve", child=self.ids[1])
+        self.run_model(dict(files=[]))
+        self.assertEqual(kinds(), ["执行受阻"])
+
     def test_dependencies_and_disabled_connection(self):
         tasks=self.flow()["items"]
         tasks[1]["depends"]=[self.ids[0]]

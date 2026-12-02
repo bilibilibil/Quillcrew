@@ -1,4 +1,5 @@
 """Local project coordination. One versioned plan, branch and event trail per delivery."""
+import ast
 import hashlib
 import json
 import os
@@ -308,6 +309,100 @@ def difference(work):
     return patch
 
 
+def snapshot_tree(flow, item):
+    work = item["work"]
+    git(work, "add", "--", ":(literal)" + item["scope"])
+    tree = git(work, "write-tree")
+    changed = git(work, "diff", "--name-only", "-z", "--no-renames", item["start"], tree, "--")
+    if any(not PurePosixPath(path).is_relative_to(item["scope"]) for path in changed.split("\0") if path):
+        raise ValueError("交付包含审批范围外的文件，请核对工作区")
+    # Keep uncommitted deliveries reachable after worktree changes and Git GC.
+    ref = f"refs/quillcrew/reviews/{flow['id']}/{item['id']}/{item['attempt']}"
+    git(work, "update-ref", ref, tree)
+    return tree
+
+
+def prior_delivery(item):
+    return next((r for r in reversed(item.get("history", [])) if r.get("tree") and r.get("start")), None)
+
+
+def review_diff(flow, item, body):
+    attempt = body.get("attempt", item["attempt"])
+    rounds = [*item.get("history", []), item]
+    record = next((r for r in rounds if r.get("attempt") == attempt and r.get("start")), None)
+    if not record:
+        raise ValueError("该轮没有留存可查看的 Diff")
+    target = record.get("tree") or record.get("commit")
+    mode = body.get("mode", "full")
+    base = record["start"]
+    if mode == "changes":
+        prior = prior_delivery({"history": rounds[:rounds.index(record)]})
+        if not prior:
+            raise ValueError("缺少上一轮交付")
+        base = prior["tree"]
+    elif mode != "full":
+        raise ValueError("未知的比较方式")
+    if target:
+        patch = git(flow["project"]["path"], "-c", "core.quotePath=false", "diff", "--no-color",
+                    "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+                    base, target, "--", ":(literal)" + record["approval"]["scope"])
+    elif record is item and item["state"] == "review":
+        patch = difference(item["work"])
+    else:
+        raise ValueError("该轮没有留存可查看的 Diff")
+    return dict(diff=patch, digest=hashlib.sha256(patch.encode()).hexdigest(),
+                anchors=diff_anchors(patch), attempt=attempt)
+
+
+def diff_anchors(patch):
+    anchors = {}
+    old_path = new_path = None
+    in_hunk = False
+    for index, line in enumerate(patch.split("\n")):
+        if line.startswith("diff --git "):
+            in_hunk = False
+            old_path = new_path = None
+        elif line.startswith("@@ "):
+            hunk = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+            in_hunk = bool(hunk)
+            if hunk:
+                old, new = map(int, hunk.groups())
+        elif not in_hunk and line.startswith(("--- ", "+++ ")):
+            name = line[4:].rstrip("\t")
+            if name.startswith('"'):
+                name = ast.literal_eval(name)
+            if line.startswith("--- "):
+                old_path = name.removeprefix("a/")
+            else:
+                new_path = name.removeprefix("b/")
+        elif in_hunk and line.startswith(("+", "-")):
+            added = line[0] == "+"
+            anchors[index] = dict(path=new_path if added else old_path,
+                                  side="new" if added else "old", line=new if added else old)
+            new += int(added)
+            old += int(not added)
+        elif in_hunk and line.startswith(" "):
+            old += 1
+            new += 1
+    return anchors
+
+
+def record_note(flow, item, body):
+    if item["state"] != "review" or item["attempt"] != body.get("attempt"):
+        raise ValueError("仅可批注当前待审交付")
+    review = review_diff(flow, item, body)
+    row = body.get("row")
+    if (type(row) is not int or row not in review["anchors"] or review["digest"] != body.get("digest")):
+        raise ValueError("变更行已更新，请重新打开 Diff")
+    notes = item.setdefault("notes", [])
+    if len(notes) >= 200:
+        raise ValueError("此任务批注已达 200 条")
+    notes.append(dict(**review["anchors"][row], id=uuid.uuid4().hex, attempt=item["attempt"],
+                      mode=body.get("mode", "full"), digest=review["digest"], row=row,
+                      code=review["diff"].split("\n")[row][1:][:2000],
+                      text=board.required(body.get("text"), 2000), at=board.stamp()))
+
+
 def develop(fid, cid):
     try:
         with board.database() as db:
@@ -318,12 +413,22 @@ def develop(fid, cid):
             make_commit(work, "merge", "--no-edit", child(flow, dep)["commit"])
         start = git(work, "rev-parse", "HEAD")
         change(fid, cid, "独立工作区已创建", branch=branch, work=str(work), start=start)
+        previous = prior_delivery(item)
+        notes = [note for note in item.get("notes", []) if not note.get("resolvedIn")]
+        if previous and previous["approval"]["scope"] == item["scope"]:
+            pathspec = ":(literal)" + item["scope"]
+            if git(work, "diff", "--name-only", previous["start"], start, "--", pathspec):
+                raise ValueError("上游已改变返工范围内的文件，请按新基线重新规划")
+            git(work, "restore", "--source=" + previous["tree"], "--staged", "--worktree", "--", pathspec)
+        if notes:
+            change(fid, cid, f"正在按第 {notes[-1]['attempt']} 轮的审阅批注返工")
         files = read_context(work, item["scope"])
-        prompt = ('你是获批的开发 Agent，根据下方留言、接口和子任务完成代码。只提交该范围内需要修改或新增的文本文件。'
+        prompt = ('你是获批的开发 Agent，根据下方留言、接口和子任务完成代码。如有 reviewNotes，请在提供的上一轮文件上逐条落实反馈。'
+                  '只提交该范围内需要修改或新增的文本文件。'
                   '返回单个 JSON 对象 {"files":[{"path":"项目根相对路径","content":"完整文件内容"}]}。'
                   '不要返回 Markdown 或调用工具。\n' + json.dumps(dict(request=flow["raw"],
                   contract=flow["contract"], task=item["goal"], role=item["approval"]["role"],
-                  scope=item["scope"], files=files), ensure_ascii=False))
+                  scope=item["scope"], files=files, reviewNotes=notes), ensure_ascii=False))
         answer = call_model(profile(item["profile"]), prompt, work,
                             lambda msg, **kw: change(fid, cid, msg, **kw))
         apply_files(work, item["scope"], answer["files"])
@@ -332,7 +437,7 @@ def develop(fid, cid):
         if not patch:
             raise ValueError("模型交付没有产生代码变更")
         change(fid, cid, "代码已写入任务分支，等待审阅 Diff", state="review",
-               digest=hashlib.sha256(patch.encode()).hexdigest())
+               tree=snapshot_tree(flow, dict(item, work=str(work), start=start)), digest=hashlib.sha256(patch.encode()).hexdigest())
     except Exception as exc:
         change(fid, cid, str(exc)[:1000], state="error")
 
@@ -363,9 +468,9 @@ def integrate(fid):
         change(fid, message=str(exc)[:1200], state="failed")
 
 
-def office(db):
+def office(project_flows):
     rows = []
-    for flow in flows(db):
+    for flow in project_flows:
         for item in [flow, *flow["items"]]:
             if item is flow and flow["state"] != "planning":
                 continue
@@ -373,9 +478,35 @@ def office(db):
                 continue
             rows.append(dict(id=item["id"], flow=flow["id"], agent=item.get("agent", "secretary"),
                              title=item.get("title", flow["raw"][:60]), state=item["state"],
+                             attempt=item.get("attempt", 0), feedback=[n["text"] for n in item.get("notes", []) if not n.get("resolvedIn")],
                              current=item.get("current", "等待审批"), model=item.get("profile") or flow["secretary"],
                              project=Path(flow["project"]["path"]).name, branch=item.get("branch", ""),
                              updatedAt=item["log"][-1]["time"] if item.get("log") else None))
+    return rows
+
+
+def attention(project_flows):
+    rows = []
+    for flow in project_flows:
+        project = Path(flow["project"]["path"]).name
+        def add(record, kind, target):
+            rows.append(dict(project=project, title=record.get("title") or flow["raw"][:80],
+                             kind=kind, target=target, updatedAt=(record.get("log") or flow["log"])[-1]["time"]))
+        base = "/studio.html#" + flow["id"]
+        state = flow["state"]
+        if state in ("plan_error", "failed", "tested"):
+            add(flow, {"plan_error": "执行受阻", "failed": "执行受阻", "tested": "待验收"}[state],
+                base + ("/integration" if state != "plan_error" else ""))
+        if state != "draft":
+            continue
+        states = {i["id"]: i["state"] for i in flow["items"]}
+        if states and all(v == "committed" for v in states.values()):
+            add(flow, "待联调", base + "/integration")
+        for item in flow["items"]:
+            kind = {"draft": "待我审批", "review": "待审 Diff", "error": "执行受阻"}.get(item["state"])
+            if kind and not (item["state"] == "draft" and any(states[d] != "committed" for d in item["depends"])):
+                target = base + "/" + item["id"]
+                add(item, kind, target + ("/diff" if item["state"] == "review" else ""))
     return rows
 
 
@@ -411,10 +542,12 @@ def configure(items, body, agents):
             profile(values["profile"])
         if not set(values["depends"]) <= set(ids):
             raise ValueError("依赖任务已移除")
+        if old and any(not n.get("resolvedIn") for n in old.get("notes", [])) and values["scope"] != old["scope"]:
+            raise ValueError("返工范围须覆盖原批注，请保留原修改范围")
         if old and old["state"] != "draft" and any(old[k] != v for k,v in values.items()):
             raise ValueError("仅可编辑草稿，请先退回返工")
         output.append(dict(old or draft(data), **values, id=data["id"]))
-    if any(i["state"] != "draft" and i["id"] not in ids for i in items):
+    if any((i["state"] != "draft" or i.get("notes")) and i["id"] not in ids for i in items):
         raise ValueError("已审批的子任务不可移除")
     graph = {i["id"]: i["depends"] for i in output}
     finished = set()
@@ -504,8 +637,7 @@ def action(body):
             if op == "diff":
                 if body.get("child"):
                     item = child(flow, body["child"])
-                    patch = (git(item["work"], "diff", "--no-ext-diff", "--no-textconv", item["start"], item["commit"])
-                             if item.get("commit") else difference(item["work"]))
+                    return review_diff(flow, item, body)
                 else:
                     patch = git(flow["integration"], "diff", "--no-ext-diff", "--no-textconv",
                                 flow["project"]["base"], flow["head"])
@@ -547,10 +679,21 @@ def action(body):
                                         version=flow["version"], at=board.stamp())
                 event(item, "已批准，正在准备独立 Git 分支")
                 job = (develop, fid, item["id"])
+            elif op in ("note", "resolve_note") and flow["state"] == "draft":
+                item = child(flow, body["child"])
+                if op == "note":
+                    record_note(flow, item, body)
+                else:
+                    note = next((n for n in item.get("notes", []) if n["id"] == body.get("note")), None)
+                    if not note or item["state"] != "review" or item["attempt"] != body.get("attempt"):
+                        raise ValueError("仅可在当前待审交付确认批注")
+                    note.update(resolvedIn=item["attempt"], resolvedAt=board.stamp())
             elif op == "commit" and flow["state"] == "draft":
                 item = child(flow, body["child"])
                 if item["state"] != "review":
                     raise ValueError("任务尚未进入审阅")
+                if any(not n.get("resolvedIn") for n in item.get("notes", [])):
+                    raise ValueError("请先处理未解决的批注")
                 work = item["work"]
                 patch = difference(work)
                 if hashlib.sha256(patch.encode()).hexdigest() != item["digest"] or git(work,"rev-parse","HEAD") != item["start"]:
@@ -558,6 +701,8 @@ def action(body):
                 if git(work, "ls-files", "--others", "--exclude-standard"):
                     raise ValueError("工作区出现未审阅的新文件，请重新审阅")
                 git(work, "add", "--", ":(literal)" + item["scope"])
+                if item.get("tree") and git(work, "write-tree") != item["tree"]:
+                    raise ValueError("提交内容与已审快照不一致，请重新审阅")
                 make_commit(work, "commit", "-m", item["title"])
                 item.update(commit=git(work, "rev-parse", "HEAD"), state="committed")
                 event(item, "Diff 已确认，本地提交 " + item["commit"][:9])
@@ -566,11 +711,17 @@ def action(body):
                 if item["state"] not in ("review","error","committed") or any(
                         item["id"] in i["depends"] and i["state"] != "draft" for i in flow["items"]):
                     raise ValueError("请先退回已审批的下游任务")
-                item.setdefault("history", []).append({k:item[k] for k in ("approval","branch","work","commit","session","log") if k in item})
-                for k in ("approval","branch","work","commit","session","digest","start"):
-                    item.pop(k, None)
+                if not item.get("tree") and item.get("start"):
+                    if item.get("commit"):
+                        item["tree"] = git(item["work"], "rev-parse", item["commit"] + "^{tree}")
+                    elif item["state"] == "review" and hashlib.sha256(difference(item["work"]).encode()).hexdigest() == item.get("digest"):
+                        item["tree"] = snapshot_tree(flow, item)
+                fields = ("approval", "branch", "work", "commit", "session", "digest", "start", "tree")
+                history = {k: item.pop(k) for k in fields if k in item}
+                item.setdefault("history", []).append(dict(history, log=item.pop("log"), attempt=item["attempt"]))
                 item.update(state="draft", log=[])
-                event(item, "已退回草稿，保留上一轮分支")
+                pending = sum(not n.get("resolvedIn") for n in item.get("notes", []))
+                event(item, f"已退回返工，{pending} 条批注待处理" if pending else "已退回草稿，保留上一轮分支")
                 flow["state"] = "draft"
             elif op == "test" and flow["state"] in ("draft","failed"):
                 if not flow["items"] or any(i["state"] != "committed" for i in flow["items"]):

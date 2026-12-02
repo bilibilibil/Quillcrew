@@ -17,6 +17,17 @@ def answer(model, data):
                           {"title": "计算项目统计", "scope": backend, "goal": "根据现有项目动态统计。", "after": []}]}
     if model == "frontend":
         path = frontend
+        if data.get("reviewNotes"):
+            notes = [note["text"] for note in data["reviewNotes"]]
+            if not any("#retry-summary" in text for text in notes):
+                raise ValueError("演示返工支持在统计失败时添加 #retry-summary 重试按钮")
+            source = data["files"][path].replace("target.textContent = '统计暂不可用';", """target.textContent = '统计暂不可用';
+        const retry = document.createElement('button');
+        retry.id = 'retry-summary';
+        retry.textContent = '重试';
+        retry.addEventListener('click', loadSummary);
+        target.append(retry);""")
+            return {"files": [{"path": path, "content": source}]}
         source = data["files"][path].replace("  <ul", '  <p id="summary" aria-live="polite"></p>\n  <ul', 1)
         code = """    async function loadSummary() {
       const target = document.getElementById('summary');

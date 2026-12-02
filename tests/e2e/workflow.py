@@ -1,6 +1,6 @@
 """Exercise the project collaboration UI against a fresh server and Git repository."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import ThreadingHTTPServer
 from io import BytesIO
 import os
@@ -21,6 +21,9 @@ REQUEST = ('为 Signal Shelf 增加项目总览。拆成恰好两项无上游依
            '前端只修改 frontend/index.html，保留原有筛选，在 #summary 独立显示'
            '“全部 2 · 进行中 1 · 已暂停 1”，数字来自 GET /api/projects?status=summary；'
            '统计请求失败显示“统计暂不可用”，列表仍可使用。')
+
+NOTE = ("统计请求失败后目前只能刷新页面。请在失败提示旁添加 #retry-summary 重试按钮，"
+        "点击只重试统计请求；成功后移除按钮，保留现有列表和筛选状态。")
 
 
 def git(repo, *args):
@@ -70,6 +73,13 @@ def verify_page(page, repo):
                 page.reload()
                 expect(page.locator("#summary")).to_contain_text("统计暂不可用")
                 expect(page.locator("#projects li")).to_have_count(2)
+                page.select_option("#status", "paused")
+                expect(page.locator("#projects li")).to_have_text(["Ember"])
+                page.unroute("**/api/projects?status=summary")
+                page.click("#retry-summary")
+                expect(page.locator("#summary")).to_contain_text(re.compile(r"全部\s*2"))
+                expect(page.locator("#retry-summary")).to_have_count(0)
+                expect(page.locator("#projects li")).to_have_text(["Ember"])
             finally:
                 http.shutdown()
                 worker.join()
@@ -113,20 +123,60 @@ def exercise(page, url, repo, args):
     for item in items:
         page.click(f'#item-{item["id"]} [data-op=approve]')
         page.wait_for_function("id => !busy && current().items.find(i=>i.id===id).state !== 'draft'", arg=item["id"])
-    for index, item in enumerate(items):
+    backend, front = sorted(items, key=lambda i: i["scope"])
+    flow_id = page.evaluate("current().id")
+
+    def from_seat(item):
         page.click(f'#item-{item["id"]} .assigneeLink')
         expect(page.locator("#originCard h3")).to_have_text(item["title"])
-        expect(page.locator("#originCard p")).not_to_be_empty()
-        if args.screenshot and index == 0:
+        expect(page.locator("#originCard p").first).not_to_be_empty()
+        if args.screenshot and item == backend:
             page.locator(".officeRoom").first.screenshot(path=args.screenshot, animations="disabled")
         page.wait_for_function("""id => backendState?.officeTasks.some(i=>i.id===id && ['review','error'].includes(i.state))""",
                                arg=item["id"], timeout=685_000)
-        assert page.locator("#originCard a.primary").count(), page.locator("#originCard p").inner_text()
+        assert page.locator("#originCard a.primary").count(), page.locator("#originCard").inner_text()
+        inbox_link = page.locator(f'#attentionList a[href="/studio.html#{flow_id}/{item["id"]}/diff"]')
+        expect(inbox_link).to_contain_text("待审 Diff")
         page.click("#originCard a.primary")
         expect(page.locator("#review[open] #patch")).to_contain_text(item["scope"])
+
+    def commit(item):
         page.click("#confirm")
         page.wait_for_function("id => !busy && current().items.find(i=>i.id===id).state==='committed'", arg=item["id"])
-        print(f'Reviewed {item["scope"]} from {item["profile"]}.', flush=True)
+
+    from_seat(backend)
+    commit(backend)
+    backend_record = page.evaluate("id => current().items.find(i=>i.id===id)", backend["id"])
+    print("Backend approved and committed.", flush=True)
+    from_seat(front)
+    line = page.locator("#patch .diffLine.plus").filter(has_text="统计暂不可用").first
+    line.locator("[data-line]").click()
+    page.fill("#noteText", NOTE)
+    page.click("#noteForm button")
+    expect(page.locator("#patch .inlineNote")).to_have_text(NOTE)
+    expect(page.locator("#confirm")).to_be_disabled()
+    page.click("#reviseReview")
+    page.wait_for_function("id => !busy && current().items.find(i=>i.id===id).state==='draft'", arg=front["id"])
+    page.goto(url + "?view=office")
+    target = f'/studio.html#{flow_id}/{front["id"]}'
+    page.locator(f'#attentionList a[href="{target}"]').click()
+    page.click(f'#item-{front["id"]} [data-op=approve]')
+    page.wait_for_function("id => !busy && current().items.find(i=>i.id===id).attempt===2", arg=front["id"])
+    print("Round two dispatched with the inline note.", flush=True)
+    from_seat(front)
+    expect(page.locator("#reviewRound")).to_have_value("2/changes")
+    expect(page.locator("#patch")).to_contain_text("retry-summary")
+    page.select_option("#reviewRound", "1/full")
+    expect(page.locator("#patch .inlineNote")).to_have_text(NOTE)
+    code = page.locator("#patch .diffLine").evaluate_all(
+        "lines => lines.flatMap(line => [...line.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent))")
+    assert not any("retry-summary" in line for line in code)
+    page.select_option("#reviewRound", "2/changes")
+    page.locator("[data-resolve]").click()
+    expect(page.locator("#reviewNotes")).to_contain_text("第 2 轮已确认")
+    commit(front)
+    assert page.evaluate("id => current().items.find(i=>i.id===id)", backend["id"]) == backend_record
+    print("Both rounds reviewed. Backend approval, event log and commit are identical.", flush=True)
     approved = page.evaluate("current().items")
     assert len({i["branch"] for i in approved}) == 2
     assert all(i.get("session") and i["approval"]["profile"] == i["profile"] for i in approved)
@@ -141,6 +191,9 @@ def exercise(page, url, repo, args):
     page.wait_for_function("current()?.state === 'done'")
     assert git(repo, "rev-parse", "main") == page.evaluate("current().head")
     assert git(repo, "status", "--porcelain") == ""
+    print("Accepted flow", flow_id, "frontend", front["id"], "backend", backend["id"], flush=True)
+    page.goto(url + "?view=office")
+    expect(page.locator("#attentionList")).to_contain_text("当前没有待处理事项")
     verify_page(page, repo)
     print("Accepted and merged to main. Summary, filter and service failure verified in Chromium.", flush=True)
 
@@ -152,8 +205,11 @@ def main():
     parser.add_argument("--frontend", default="zcode/" + os.getenv("BOARD_GLM_MODEL", "GLM-5.4"))
     parser.add_argument("--backend", default="deepseek/headless-default")
     parser.add_argument("--screenshot", type=Path)
+    parser.add_argument("--workspace", type=Path, help="retain the sample Git repository and office data in a new directory")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as temp:
+    if args.workspace:
+        args.workspace.mkdir(parents=True, exist_ok=False)
+    with (nullcontext(args.workspace) if args.workspace else tempfile.TemporaryDirectory()) as temp:
         repo = Path(temp).resolve() / "Signal Shelf"
         subprocess.run([sys.executable, str(ROOT / "scripts/init_example.py"), str(repo)], check=True)
         with server(repo.parent / "data") as url, sync_playwright() as pw:

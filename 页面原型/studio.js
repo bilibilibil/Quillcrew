@@ -130,6 +130,7 @@ async function followTaskLink(){
  const [flowId,taskId,action]=location.hash.slice(1).split('/');
  if(!taskId)return;
  if(flowId!==current()?.id){notice('找不到对应的项目留言');return}
+ if(taskId==='integration'){document.querySelector('.integrate')?.scrollIntoView({block:'center'});return}
  const item=current().items.find(i=>i.id===taskId);
  if(!item){notice('这张子任务卡已移除');return}
  const card=document.getElementById('item-'+taskId);
@@ -168,18 +169,79 @@ $('flow').onclick=e=>{const b=e.target.closest('[data-op]');if(!b)return;const f
  if(op==='edit'){editing=body;items=structuredClone(f.items);$('contract').value=f.contract;$('contract').disabled=f.items.some(i=>i.state!=='draft');drawRows();show('editor');return}
  act(async()=>{if(op==='diff')await openDiff(f,cid);else await api(op,['retry_plan','replan'].includes(op)?{...body,secretary:$('secretary').value}:body)});
 };
-async function openDiff(f,cid,link){
+let noteRow=null;
+async function openDiff(f,cid,link,selection){
  const item=f.items.find(i=>i.id===cid);
+ const prior=(item?.history||[]).filter(r=>r.start&&(r.tree||r.commit));
+ const options=[];
+ if(item){
+   for(const r of [...prior,item]){
+     if(options.length)options.push([r.attempt+'/changes','第 '+r.attempt+' 轮 · 与上次交付比较']);
+     options.push([r.attempt+'/full','第 '+r.attempt+' 轮 · 完整改动']);
+   }
+ }
+ const value=selection||(item?item.attempt+(prior.length?'/changes':'/full'):'');
+ const [round,mode]=value.split('/');
  const body={id:f.id,child:cid,version:f.version};
+ if(item)Object.assign(body,{attempt:Number(round),mode});
  const result=await api('diff',body);
  if(current()?.id!==f.id||(link&&location.hash!==link))return;
- $('patch').innerHTML=result.diff.split('\n').map(s=>'<span class="'+(s.startsWith('+')?'plus':s.startsWith('-')?'minus':'')+'">'+esc(s)+'</span>').join('\n');
+ const active=!!item&&item.state==='review'&&body.attempt===item.attempt;
+ const notes=item?.notes||[];
+ reviewing={...body,digest:result.digest,anchors:result.anchors};
+ noteRow=null;
+ $('noteForm').hidden=true;
+ $('noteText').value='';
+ $('roundField').hidden=!item;
+ $('reviewRound').innerHTML=options.map(([key,title])=>opt(key,title,value)).join('');
+ $('patch').innerHTML=result.diff.split('\n').map((text,index)=>{
+   const anchor=result.anchors?.[index];
+   const label=anchor?(anchor.side==='old'?'−':'+')+anchor.line:'';
+   const control=active&&anchor?`<button class="lineNote" type="button" data-line="${index}" title="批注此行" aria-label="${esc(anchor.path)} ${label} 行，添加批注">${label}</button>`:'';
+   const inline=notes.filter(n=>n.digest===result.digest&&n.attempt===body.attempt&&n.row===index)
+     .map(n=>'<small class="inlineNote">'+esc(n.text)+'</small>').join('');
+   return '<span class="diffLine '+(text.startsWith('+')?'plus':text.startsWith('-')?'minus':'')+'">'+control+esc(text)+inline+'</span>';
+ }).join('')||'两轮之间没有变动';
+ if(!result.diff)$('patch').textContent='两轮之间没有变动';
+ $('reviewNotes').innerHTML=notes.length?'<h3>审阅批注</h3>'+notes.map(n=>{
+   const state=n.resolvedIn?'第 '+n.resolvedIn+' 轮已确认':'待处理';
+   const resolve=active&&!n.resolvedIn?`<button data-resolve="${esc(n.id)}">${n.attempt===item.attempt?'关闭这条批注':'确认已修复'}</button>`:'';
+   return `<article><small>第 ${n.attempt} 轮 · ${esc(n.path)} · ${n.side==='old'?'旧':'新'}行 ${n.line} · ${state}</small><p>${esc(n.text)}</p>${resolve}</article>`;
+ }).join(''):'';
  $('diffTitle').textContent=item?item.title:'联调变更 → '+f.project.branch;
- reviewing={...body,op:cid?'commit':'merge'};
  $('confirm').textContent=cid?'确认本地提交':'验收并合并到 '+f.project.branch;
- $('confirm').hidden=cid?item.state!=='review':f.state!=='tested';
+ $('confirm').hidden=cid?!active:f.state!=='tested';
+ $('confirm').disabled=active&&notes.some(n=>!n.resolvedIn);
+ $('reviseReview').hidden=!active;
  if(!$('review').open)show('review');
 }
+function reviewRequest(){
+ const {id,child,version,attempt,mode,digest}=reviewing;
+ return {id,child,version,attempt,mode,digest};
+}
+async function reloadReview(){
+ const selection=$('reviewRound').value;
+ await refresh(true);
+ await openDiff(current(),reviewing.child,null,selection);
+}
+$('reviewRound').onchange=()=>act(()=>openDiff(current(),reviewing.child,null,$('reviewRound').value));
+$('patch').onclick=e=>{
+ const line=e.target.closest('[data-line]');
+ if(!line)return;
+ noteRow=Number(line.dataset.line);
+ const anchor=reviewing.anchors[noteRow];
+ $('noteAnchor').textContent=anchor.path+' · '+(anchor.side==='old'?'旧':'新')+'行 '+anchor.line;
+ $('noteForm').hidden=false;$('noteText').focus();
+};
+$('noteForm').onsubmit=e=>{
+ e.preventDefault();
+ act(async()=>{await api('note',{...reviewRequest(),row:noteRow,text:$('noteText').value});await reloadReview()});
+};
+$('reviewNotes').onclick=e=>{
+ const note=e.target.closest('[data-resolve]');
+ if(note)act(async()=>{await api('resolve_note',{...reviewRequest(),note:note.dataset.resolve});await reloadReview()});
+};
+$('reviseReview').onclick=()=>act(async()=>{await api('revise',reviewRequest());$('review').close()});
 $('review').addEventListener('close',()=>{
  const [fid,cid,action]=location.hash.slice(1).split('/');
  if(action==='diff'&&fid===reviewing?.id&&cid===reviewing?.child){
@@ -187,7 +249,7 @@ $('review').addEventListener('close',()=>{
    document.getElementById('item-'+cid)?.focus({preventScroll:true});
  }
 });
-$('confirm').onclick=()=>act(async()=>{await api(reviewing.op,reviewing);$('review').close()});
+$('confirm').onclick=()=>act(async()=>{await api(reviewing.child?'commit':'merge',reviewRequest());$('review').close()});
 (async function poll(){try{if(!busy)await refresh()}catch(e){notice(e.message)}finally{setTimeout(poll,1100)}})();
 
 let previousConnections;

@@ -197,7 +197,8 @@ def public_task(body):
 
 def snapshot():
     with database() as db:
-        return {"defaults": setting(db, "studioDefaults", {}), "archivedAgents": setting(db, "archivedAgents", []), "officeTasks": studio.office(db), "tasks": [public_task(row[0]) for row in db.execute("select body from tasks order by id desc")],
+        project_flows = studio.flows(db)
+        return {"defaults": setting(db, "studioDefaults", {}), "archivedAgents": setting(db, "archivedAgents", []), "officeTasks": studio.office(project_flows), "attention": studio.attention(project_flows), "tasks": [public_task(row[0]) for row in db.execute("select body from tasks order by id desc")],
                 "agents": setting(db, "agents", DEFAULT_AGENTS), "active": setting(db, "active", "zcode"),
                 "plugins": [{"id": key, "name": value[0]} for key, value in plugins().items()]}
 

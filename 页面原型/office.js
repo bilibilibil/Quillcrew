@@ -53,11 +53,35 @@ function showOriginCard(item,agent){
   const message=!agent?'原负责人已离开工位':!item?'任务已移除或取消指派':
     item.agent!==agent.id?'这张任务卡已改派给其他 Agent':item.current;
   const time=item?.updatedAt?' · '+logTime(item.updatedAt):'';
-  panel.innerHTML=`<div><small>来自项目协作${item?' · '+esc(item.project):''}</small><h3>${esc(title)}</h3>
-    <p>${esc(message)}${esc(time)}</p></div><div class="originActions"><a class="secondary" href="${path}">返回任务卡</a>
+  const feedback=item?.feedback?.length?`<p>待处理批注 · ${item.feedback.map(esc).join('；')}</p>`:'';
+  const round=item?.attempt?' · 第 '+item.attempt+' 轮':'';
+  panel.innerHTML=`<div><small>来自项目协作${item?' · '+esc(item.project):''}${round}</small><h3>${esc(title)}</h3>
+    <p>${esc(message)}${esc(time)}</p>${feedback}</div><div class="originActions"><a class="secondary" href="${path}">返回任务卡</a>
     ${canReview?`<a class="primary" href="${path}/diff">审这张卡的 Diff</a>`:''}</div>`;
 }
+function renderAttention(){
+  $('attention').hidden=!live;
+  if(!live)return;
+  const kinds={wait:'待我审批',review:'待验收',clarify:'待补充',plan_error:'执行受阻',exec_error:'执行受阻'};
+  const rows=[...(backendState?.attention||[]),...tasks.filter(t=>kinds[t.state]).map(t=>({
+    title:t.title,kind:kinds[t.state],project:'留言工作台',task:t.id,updatedAt:t.log?.at(-1)?.time
+  }))].sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''));
+  $('attentionCount').textContent=rows.length;
+  const list=$('attentionList');
+  const html=rows.map(r=>{
+    const content=`<b>${esc(r.kind)}</b><span>${esc(r.title)}</span><small>${esc(r.project)}</small>`;
+    return r.target?`<a href="${esc(r.target)}">${content}</a>`:`<button data-inbox-task="${r.task}">${content}</button>`;
+  }).join('')||'<p>当前没有待处理事项</p>';
+  if(list.innerHTML!==html)list.innerHTML=html;
+}
+$('attentionList').onclick=e=>{
+  const btn=e.target.closest('[data-inbox-task]');
+  if(!btn)return;
+  expanded=Number(btn.dataset.inboxTask);view='all';render();
+  $('queue').querySelector(`[data-open="${expanded}"]`)?.focus();
+};
 function renderOffice(){
+  renderAttention();
   $('pastAgents').hidden=!archivedAgents.length;
   const roster=officeRoster();
   const linkedAgent=originTask&&roster.find(a=>a.id===originTask.agent);
@@ -108,13 +132,16 @@ function renderOffice(){
     const [x,y]=seatsXY[selected.seat%4];
     peek.style.left=(100*x/384)+'%';
     peek.style.bottom=(100*(214-y+18)/214)+'%';
-    const latest=live&&((originItem?.agent===selected.id&&originItem)||sessions[0]);
+    const latest=live&&((originItem?.agent===selected.id&&originItem)||[...sessions].sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''))[0]);
     const idle=latest?taskSummary(latest):isSec?'待命 · 等待新留言':sessions.some(t=>t.state==='wait')?'待命 · 等待任务获批':'待命 · 暂无执行步骤';
     peek.innerHTML=current.length?current.map(t=>{
-      if(live)return `<div><small>${esc(t.title)}</small><strong>${esc(t.current)}</strong></div>`;
+      if(live){
+        const time=t.updatedAt||t.log?.at(-1)?.time;
+        return `<div><small>${esc(t.title)} ${time?esc(logTime(time)):''}</small><strong>${esc(t.current)}</strong></div>`;
+      }
       const steps=route(t);
       return `<div><small>${esc(t.title)}</small><strong>第 ${t.step+1}/${steps.length} 步 · ${esc(steps[t.step])}</strong></div>`;
-    }).join(''):`<div><small>${esc(latest?latest.title:selected.name)}</small><strong>${esc(idle)}</strong></div>`;
+    }).join(''):`<div><small>${esc(latest?latest.title:selected.name)} ${live&&latest?.updatedAt?esc(logTime(latest.updatedAt)): ''}</small><strong>${esc(idle)}</strong></div>`;
   }
   const chips=values=>values.map(v=>`<span class="tag">${esc(v)}</span>`).join('');
   const seatOptions=Array.from({length:(lastRoom+1)*4-1},(_,n)=>n+1).map(i=>{
